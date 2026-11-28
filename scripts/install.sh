@@ -243,6 +243,7 @@ uninstall_crabdns() {
             /etc/init.d/crabdns disable >/dev/null 2>&1 || true
             rm -f /etc/init.d/crabdns
         fi
+        restore_openwrt_dnsmasq
     elif command -v systemctl >/dev/null 2>&1; then
         systemctl stop crabdns >/dev/null 2>&1 || true
         systemctl disable crabdns >/dev/null 2>&1 || true
@@ -399,24 +400,144 @@ EOF
 }
 
 check_port_53_conflict() {
+    rollback_fn="${1:-}"
     case "$DNS_LISTEN" in
         *:53) ;;
         *) return 0 ;;
     esac
+    conflict=""
     if command -v ss >/dev/null 2>&1; then
         conflict="$(ss -tulnp 2>/dev/null | grep -E '[:.]53[[:space:]]' | grep -v 'crabdns' || true)"
-        if [ -n "$conflict" ]; then
-            log "WARNING: Port 53 appears to be in use:"
-            printf '%s\n' "$conflict" >&2
-            err "Port 53 conflict detected. Re-run with --takeover (or --systemd-resolved takeover / --openwrt-dnsmasq takeover) or choose --dns-listen 0.0.0.0:5354."
-        fi
+    elif command -v netstat >/dev/null 2>&1; then
+        conflict="$(netstat -tulnp 2>/dev/null | grep -E '[:.]53[[:space:]]' | grep -v 'crabdns' || true)"
     fi
+    if [ -n "$conflict" ]; then
+        log "WARNING: Port 53 appears to be in use:"
+        printf '%s\n' "$conflict" >&2
+        if [ -n "$rollback_fn" ]; then
+            "$rollback_fn"
+        fi
+        err "Port 53 conflict detected. Re-run with --takeover (or --systemd-resolved takeover / --openwrt-dnsmasq takeover) or choose --dns-listen 0.0.0.0:5354."
+    fi
+}
+
+backup_openwrt_dnsmasq() {
+    bak="${CONFIG_DIR}/openwrt_dnsmasq.bak"
+    [ -f "$bak" ] && return 0
+    mkdir -p "$CONFIG_DIR"
+    orig_port="$(uci -q get dhcp.@dnsmasq[0].port 2>/dev/null || true)"
+    orig_noresolv="$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null || true)"
+    orig_server="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)"
+    orig_dhcp_opt="$(uci -q get dhcp.lan.dhcp_option 2>/dev/null || true)"
+    {
+        printf 'port=%s\n' "$orig_port"
+        printf 'noresolv=%s\n' "$orig_noresolv"
+        printf 'server=%s\n' "$orig_server"
+        printf 'dhcp_option=%s\n' "$orig_dhcp_opt"
+    } >"$bak"
+}
+
+restore_openwrt_dnsmasq() {
+    command -v uci >/dev/null 2>&1 || return 0
+    bak="${CONFIG_DIR}/openwrt_dnsmasq.bak"
+    changed=0
+    if [ -f "$bak" ]; then
+        orig_port="$(sed -n 's/^port=//p' "$bak" | head -n 1)"
+        orig_noresolv="$(sed -n 's/^noresolv=//p' "$bak" | head -n 1)"
+        orig_server="$(sed -n 's/^server=//p' "$bak" | head -n 1)"
+        orig_dhcp_opt="$(sed -n 's/^dhcp_option=//p' "$bak" | head -n 1)"
+
+        if [ -n "$orig_port" ]; then
+            uci set "dhcp.@dnsmasq[0].port=${orig_port}"
+        else
+            uci delete dhcp.@dnsmasq[0].port >/dev/null 2>&1 || true
+        fi
+        if [ -n "$orig_noresolv" ]; then
+            uci set "dhcp.@dnsmasq[0].noresolv=${orig_noresolv}"
+        else
+            uci delete dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1 || true
+        fi
+        uci delete dhcp.@dnsmasq[0].server >/dev/null 2>&1 || true
+        for srv in $orig_server; do
+            uci add_list "dhcp.@dnsmasq[0].server=${srv}"
+        done
+        uci delete dhcp.lan.dhcp_option >/dev/null 2>&1 || true
+        for opt in $orig_dhcp_opt; do
+            uci add_list "dhcp.lan.dhcp_option=${opt}"
+        done
+        rm -f "$bak"
+        changed=1
+    else
+        cur_port="$(uci -q get dhcp.@dnsmasq[0].port 2>/dev/null || true)"
+        if [ "$cur_port" = "0" ]; then
+            uci delete dhcp.@dnsmasq[0].port >/dev/null 2>&1 || true
+            changed=1
+        fi
+        cur_server="$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null || true)"
+        case "$cur_server" in
+            127.0.0.1#*)
+                uci delete dhcp.@dnsmasq[0].server >/dev/null 2>&1 || true
+                uci delete dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1 || true
+                changed=1
+                ;;
+        esac
+    fi
+    if [ "$changed" -eq 1 ]; then
+        uci commit dhcp
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+        log "Restored OpenWrt dnsmasq configuration."
+    fi
+}
+
+warn_openwrt_firewall_53_redirect() {
+    fw_hits="$(uci show firewall 2>/dev/null | grep -E "dest_port='?53'?" || true)"
+    nat_hits=""
+    if command -v nft >/dev/null 2>&1; then
+        nat_hits="$(nft list ruleset 2>/dev/null | grep -E 'dport 53 .*(redirect|dnat)' || true)"
+    elif command -v iptables >/dev/null 2>&1; then
+        nat_hits="$(iptables -t nat -S 2>/dev/null | grep -E 'dport 53 .*(REDIRECT|DNAT)' || true)"
+    fi
+    if [ -n "$fw_hits" ] || [ -n "$nat_hits" ]; then
+        log "WARNING: Detected port 53 firewall redirect/DNAT rules; verify they do not conflict with CrabDNS:"
+        [ -n "$fw_hits" ] && printf '%s\n' "$fw_hits" >&2
+        [ -n "$nat_hits" ] && printf '%s\n' "$nat_hits" >&2
+    fi
+}
+
+verify_crabdns_ready() {
+    dns_port="${DNS_LISTEN##*:}"
+    i=0
+    while [ "$i" -lt 6 ]; do
+        proc_ok=0
+        if command -v pidof >/dev/null 2>&1 && pidof crabdns >/dev/null 2>&1; then
+            proc_ok=1
+        elif command -v pgrep >/dev/null 2>&1 && pgrep -x crabdns >/dev/null 2>&1; then
+            proc_ok=1
+        fi
+        if [ "$proc_ok" -eq 1 ]; then
+            if command -v ss >/dev/null 2>&1; then
+                if ss -tulnp 2>/dev/null | grep -E "[:.]${dns_port}[[:space:]]" | grep -q 'crabdns'; then
+                    return 0
+                fi
+            elif command -v netstat >/dev/null 2>&1; then
+                if netstat -tulnp 2>/dev/null | grep -E "[:.]${dns_port}[[:space:]]" | grep -q 'crabdns'; then
+                    return 0
+                fi
+            else
+                return 0
+            fi
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    return 1
 }
 
 configure_openwrt_dnsmasq() {
     mode="$1"
     [ "$mode" = "none" ] && return 0
     require_cmd uci
+    backup_openwrt_dnsmasq
 
     case "$mode" in
         upstream)
@@ -450,7 +571,7 @@ if is_openwrt; then
     cat >/etc/init.d/crabdns <<EOF
 #!/bin/sh /etc/rc.common
 
-START=95
+START=25
 STOP=10
 USE_PROCD=1
 
@@ -469,15 +590,34 @@ start_service() {
 EOF
     chmod 0755 /etc/init.d/crabdns
     configure_openwrt_dnsmasq "$OPENWRT_DNSMASQ"
+    if [ "$OPENWRT_DNSMASQ" = "takeover" ]; then
+        check_port_53_conflict restore_openwrt_dnsmasq
+        warn_openwrt_firewall_53_redirect
+    else
+        check_port_53_conflict
+        [ "$OPENWRT_DNSMASQ" = "upstream" ] && warn_openwrt_firewall_53_redirect
+    fi
     /etc/init.d/crabdns enable
     /etc/init.d/crabdns restart
+    if ! verify_crabdns_ready; then
+        log "ERROR: CrabDNS failed to become ready on ${DNS_LISTEN}; rolling back..."
+        /etc/init.d/crabdns stop >/dev/null 2>&1 || true
+        if [ "$OPENWRT_DNSMASQ" != "none" ]; then
+            restore_openwrt_dnsmasq
+        fi
+        err "CrabDNS startup verification failed. Check logread / syslog for details."
+    fi
     log "OpenWrt procd service enabled and started."
     if [ "$OPENWRT_DNSMASQ" = "none" ]; then
         log "Note: dnsmasq was not modified. Configure dnsmasq forwarding or re-run with --openwrt-dnsmasq upstream|takeover."
     fi
 elif command -v systemctl >/dev/null 2>&1; then
     configure_systemd_resolved "$SYSTEMD_RESOLVED"
-    check_port_53_conflict
+    if [ "$SYSTEMD_RESOLVED" = "takeover" ]; then
+        check_port_53_conflict restore_systemd_resolved
+    else
+        check_port_53_conflict
+    fi
     cat >/etc/systemd/system/crabdns.service <<EOF
 [Unit]
 Description=CrabDNS Ad-blocking DNS Server
