@@ -88,3 +88,41 @@ fn test_login_rate_limiter_prunes_expired_and_caps_entries() {
     }
     assert!(limiter.tracked_entries() <= MAX_LOGIN_ATTEMPT_ENTRIES);
 }
+
+#[test]
+fn test_csrf_origin_http1_host_header() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static("dns.example.com:3000"));
+    headers.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("http://dns.example.com:3000"),
+    );
+    let uri: Uri = "/api/config".parse().unwrap();
+    assert!(is_csrf_origin_valid(&headers, &uri));
+
+    headers.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("http://evil.example.com"),
+    );
+    assert!(!is_csrf_origin_valid(&headers, &uri));
+}
+
+#[test]
+fn test_csrf_origin_http2_authority_without_host_header() {
+    // HTTP/2 requests carry `:authority` in the URI and have no `Host` header.
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://dns.example.com:8443"),
+    );
+    headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    let uri: Uri = "https://dns.example.com:8443/api/config".parse().unwrap();
+    assert!(is_csrf_origin_valid(&headers, &uri));
+    assert!(is_ws_origin_allowed(true, &headers, &uri));
+
+    let evil: Uri = "https://evil.example.com/api/config".parse().unwrap();
+    assert!(!is_csrf_origin_valid(&headers, &evil));
+
+    let no_authority: Uri = "/api/config".parse().unwrap();
+    assert!(!is_csrf_origin_valid(&headers, &no_authority));
+}

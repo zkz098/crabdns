@@ -8,7 +8,7 @@ use aws_lc_rs::pbkdf2;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use axum::Json;
 use axum::extract::{ConnectInfo, Extension, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
@@ -365,7 +365,7 @@ fn extract_authority_from_url(raw: &str) -> Option<&str> {
     Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
 }
 
-pub(crate) fn is_ws_origin_allowed(_auth_enabled: bool, headers: &HeaderMap) -> bool {
+pub(crate) fn is_ws_origin_allowed(_auth_enabled: bool, headers: &HeaderMap, uri: &Uri) -> bool {
     if has_bearer_auth(headers) {
         return true;
     }
@@ -373,12 +373,23 @@ pub(crate) fn is_ws_origin_allowed(_auth_enabled: bool, headers: &HeaderMap) -> 
         || headers.contains_key(header::REFERER)
         || headers.contains_key("sec-fetch-site");
     if has_origin_hint {
-        return is_csrf_origin_valid(headers);
+        return is_csrf_origin_valid(headers, uri);
     }
     true
 }
 
-pub(crate) fn is_csrf_origin_valid(headers: &HeaderMap) -> bool {
+/// Returns the request authority. HTTP/1.1 carries it in the `Host` header, while HTTP/2
+/// (negotiated on the HTTPS listener) sends `:authority` instead and has no `Host` header.
+fn request_authority<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str))
+}
+
+pub(crate) fn is_csrf_origin_valid(headers: &HeaderMap, uri: &Uri) -> bool {
     if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let val = sec_fetch.trim();
         if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
@@ -386,12 +397,7 @@ pub(crate) fn is_csrf_origin_valid(headers: &HeaderMap) -> bool {
         }
     }
 
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    else {
+    let Some(host) = request_authority(headers, uri) else {
         return false;
     };
 
@@ -423,7 +429,7 @@ pub async fn csrf_protection(
     if !cfg.web_auth_enabled || has_bearer_auth(req.headers()) {
         return next.run(req).await;
     }
-    if !is_csrf_origin_valid(req.headers()) {
+    if !is_csrf_origin_valid(req.headers(), req.uri()) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "CSRF check failed: untrusted request origin" })),

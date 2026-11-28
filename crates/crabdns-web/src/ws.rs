@@ -274,10 +274,11 @@ fn current_blocking_status(state: &RouterState) -> BlockingStatusResponse {
 pub async fn ws_events(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     State(state): State<RouterState>,
 ) -> Response {
     let auth_enabled = state.app.config.load().web_auth_enabled;
-    if !crate::auth::is_ws_origin_allowed(auth_enabled, &headers) {
+    if !crate::auth::is_ws_origin_allowed(auth_enabled, &headers, &uri) {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Invalid WebSocket origin" })),
