@@ -357,7 +357,7 @@ EOF
     log "Created config at $CONFIG_FILE (profile: $PROFILE)"
 else
     log "Preserving existing config at $CONFIG_FILE"
-    if [ "$DNS_LISTEN_EXPLICIT" -eq 1 ] || [ "$TAKEOVER" -eq 1 ] || [ "$OPENWRT_DNSMASQ" = "takeover" ] || [ "$SYSTEMD_RESOLVED" = "takeover" ]; then
+    if [ "$DNS_LISTEN_EXPLICIT" -eq 1 ] || [ "$TAKEOVER" -eq 1 ] || [ "$OPENWRT_DNSMASQ" = "takeover" ] || [ "$OPENWRT_DNSMASQ" = "upstream" ] || [ "$SYSTEMD_RESOLVED" = "takeover" ]; then
         if grep -qE '^[[:space:]]*listen_dns[[:space:]]*=' "$CONFIG_FILE"; then
             sed -i "s|^[[:space:]]*listen_dns[[:space:]]*=.*|listen_dns = \"${DNS_LISTEN}\"|" "$CONFIG_FILE"
         else
@@ -542,6 +542,7 @@ configure_openwrt_dnsmasq() {
     case "$mode" in
         upstream)
             dns_port="${DNS_LISTEN##*:}"
+            uci delete dhcp.@dnsmasq[0].port >/dev/null 2>&1 || true
             uci set dhcp.@dnsmasq[0].noresolv='1'
             uci delete dhcp.@dnsmasq[0].server >/dev/null 2>&1 || true
             uci add_list "dhcp.@dnsmasq[0].server=127.0.0.1#${dns_port}"
@@ -550,6 +551,8 @@ configure_openwrt_dnsmasq() {
             log "Configured dnsmasq to forward DNS queries to 127.0.0.1#${dns_port}"
             ;;
         takeover)
+            uci delete dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1 || true
+            uci delete dhcp.@dnsmasq[0].server >/dev/null 2>&1 || true
             uci set dhcp.@dnsmasq[0].port='0'
             lan_ip="$(uci -q get network.lan.ipaddr 2>/dev/null | awk '{print $1}' | cut -d/ -f1 || true)"
             existing_opts="$(uci -q get dhcp.lan.dhcp_option 2>/dev/null || true)"
