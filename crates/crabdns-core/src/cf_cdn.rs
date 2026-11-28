@@ -636,6 +636,7 @@ impl CfCdnManager {
         );
 
         if modified {
+            msg.metadata.authentic_data = false;
             msg.answers
                 .retain(|rec| rec.record_type() != RecordType::RRSIG);
             msg.additionals

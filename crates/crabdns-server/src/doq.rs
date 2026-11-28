@@ -41,7 +41,8 @@ pub fn build_doq_server_config(
     if let Ok(idle) = quinn::IdleTimeout::try_from(idle_timeout) {
         transport.max_idle_timeout(Some(idle));
     }
-    transport.max_concurrent_bidi_streams(64_u32.into());
+    transport
+        .max_concurrent_bidi_streams(u32::try_from(MAX_DOQ_STREAMS_PER_CONN).unwrap_or(32).into());
     server_cfg.transport_config(Arc::new(transport));
     Ok(server_cfg)
 }
@@ -77,8 +78,8 @@ pub async fn run_doq_server(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -138,8 +139,8 @@ async fn handle_doq_connection(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }

@@ -59,8 +59,8 @@ pub async fn run_dot_server(
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }

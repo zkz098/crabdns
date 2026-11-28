@@ -79,8 +79,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -90,27 +89,29 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut config = Config::load_or_default(cli.config.as_deref())?;
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
     if let Some(Commands::Update {
         check,
         manifest_url,
     }) = cli.command
     {
-        return run_cli_self_update(
+        return rt.block_on(run_cli_self_update(
             &config.bootstrap.data_dir,
             check,
             manifest_url.or(cli.update_manifest_url),
-        )
-        .await;
+        ));
     }
 
     if cli.check_update || cli.self_update {
         let check_only = cli.check_update && !cli.self_update;
-        return run_cli_self_update(
+        return rt.block_on(run_cli_self_update(
             &config.bootstrap.data_dir,
             check_only,
             cli.update_manifest_url,
-        )
-        .await;
+        ));
     }
 
     if let Some(addr) = cli.dns_listen {
@@ -132,23 +133,30 @@ async fn main() -> anyhow::Result<()> {
         config.bootstrap.listen_doh3 = Some(addr);
     }
 
-    let mut server = spawn_server(config).await?;
-    let should_restart = tokio::select! {
-        res = wait_for_shutdown_signal() => {
-            res?;
-            false
+    let should_restart = rt.block_on(async move {
+        let mut server = spawn_server(config).await?;
+        let should_restart = tokio::select! {
+            res = wait_for_shutdown_signal() => {
+                res?;
+                false
+            }
+            () = server.wait_for_restart() => {
+                true
+            }
+        };
+        if should_restart {
+            tracing::info!("restarting crabdns service");
+        } else {
+            tracing::info!("shutting down crabdns");
         }
-        () = server.wait_for_restart() => {
-            true
-        }
-    };
+        server.shutdown().await;
+        anyhow::Ok(should_restart)
+    })?;
+
+    // Ensure all Tokio workers, blocking threads, and DB handles are torn down before exec().
+    rt.shutdown_timeout(Duration::from_secs(5));
     if should_restart {
-        tracing::info!("restarting crabdns service");
-        server.shutdown().await;
         reexec_self()?;
-    } else {
-        tracing::info!("shutting down crabdns");
-        server.shutdown().await;
     }
     Ok(())
 }

@@ -564,6 +564,32 @@ impl DnsPipeline {
 
         if !flags.blocking_disabled
             && !flags.explicitly_allowed
+            && flags.dns_rebinding_on
+            && let Some(ref resp_msg) = parsed_hit
+            && contains_rebinding_ip_msg(resp_msg)
+        {
+            let (blocked_bytes, rcode) =
+                build_blocked_response(request, meta.qtype, flags.block_mode)?;
+            let blocked_bytes = self.maybe_attach_ede(
+                request,
+                blocked_bytes,
+                EDE_PROHIBITED,
+                Some("DNS rebinding protection"),
+            );
+            self.emit_log(
+                meta,
+                QueryOutcome::Blocked,
+                Some("security:dns-rebinding".to_string()),
+                Some("security".to_string()),
+                Some("cache".to_string()),
+                rcode,
+                extract_answer_summaries(&blocked_bytes),
+            );
+            return Ok(Some(blocked_bytes));
+        }
+
+        if !flags.blocking_disabled
+            && !flags.explicitly_allowed
             && flags.cname_cloaking_on
             && let Some(ref resp_msg) = parsed_hit
             && let Some(blk) =

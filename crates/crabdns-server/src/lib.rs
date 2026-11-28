@@ -11,7 +11,7 @@ use crabdns_storage::{StorageEngine, spawn_log_sink};
 use crabdns_web::acme_api::AcmeManager;
 use crabdns_web::tls_api::TlsReloader;
 use crabdns_web::update_api::UpdateManager;
-use crabdns_web::{AppState, build_router_with_managers};
+use crabdns_web::{AppState, build_router_with_managers_and_shutdown};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -35,6 +35,14 @@ const WEB_MAX_CONNECTIONS: usize = 512;
 pub(crate) const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct ShutdownGuard(watch::Sender<bool>);
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 pub struct RunningServer {
     pub dns_addr: SocketAddr,
     pub web_addr: SocketAddr,
@@ -45,7 +53,7 @@ pub struct RunningServer {
     pub pipeline: Arc<DnsPipeline>,
     pub storage: Arc<StorageEngine>,
     config: Arc<ArcSwap<Config>>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_guard: ShutdownGuard,
     restart_rx: watch::Receiver<bool>,
     udp_tasks: Vec<JoinHandle<()>>,
     tcp_task: JoinHandle<()>,
@@ -85,7 +93,7 @@ impl RunningServer {
     }
 
     pub async fn shutdown(self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.shutdown_guard.0.send(true);
 
         for task in self.udp_tasks {
             join_with_timeout(task, SHUTDOWN_JOIN_TIMEOUT).await;
@@ -474,7 +482,7 @@ async fn start_web_and_tls(
     let tls_reloader: Option<Arc<dyn TlsReloader>> = Some(Arc::clone(tls_manager) as _);
     let updater = Arc::new(UpdateManager::new());
     let restart_rx = updater.subscribe_restart();
-    let app = build_router_with_managers(
+    let app = build_router_with_managers_and_shutdown(
         AppState {
             config: Arc::clone(config),
             pipeline: Arc::clone(pipeline),
@@ -484,6 +492,7 @@ async fn start_web_and_tls(
         },
         updater,
         Arc::clone(acme_manager),
+        Some(shutdown_rx.clone()),
     );
 
     let web_max_connections = tcp_max_connections.max(WEB_MAX_CONNECTIONS);
@@ -495,7 +504,9 @@ async fn start_web_and_tls(
                     acceptor,
                     shutdown_rx.clone(),
                 )?;
-                let tls_app = app.clone();
+                let tls_app = app
+                    .clone()
+                    .layer(axum::Extension(crabdns_web::auth::IsTls(true)));
                 let tls_shutdown = shutdown_rx.clone();
                 let limited_https = tls::PermittedListener::new(
                     https_listener,
@@ -758,7 +769,7 @@ pub async fn spawn_server(mut config: Config) -> anyhow::Result<RunningServer> {
         pipeline,
         storage,
         config,
-        shutdown_tx,
+        shutdown_guard: ShutdownGuard(shutdown_tx),
         restart_rx: web_tls.restart_rx,
         udp_tasks,
         tcp_task,

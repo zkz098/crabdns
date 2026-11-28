@@ -1,9 +1,10 @@
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use crabdns_core::{CfCdnStatus, QueryEvent};
 use crabdns_storage::{CompiledLogsFilter, LogsFilter};
 use serde::{Deserialize, Serialize};
@@ -275,6 +276,14 @@ pub async fn ws_events(
     headers: HeaderMap,
     State(state): State<RouterState>,
 ) -> Response {
+    let auth_enabled = state.app.config.load().web_auth_enabled;
+    if !crate::auth::is_ws_origin_allowed(auth_enabled, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid WebSocket origin" })),
+        )
+            .into_response();
+    }
     let session_token = crate::auth::extract_token(&headers);
     ws.on_upgrade(move |socket| handle_ws_events(socket, state, session_token))
 }
@@ -424,18 +433,38 @@ async fn handle_client_text(
     }
 }
 
+async fn wait_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn handle_ws_events(
     mut socket: WebSocket,
     state: RouterState,
     session_token: Option<String>,
 ) {
     let mut session = WsSessionState::new(&state);
+    let mut shutdown_rx = state.shutdown_rx.clone();
     let mut ping_interval = make_delayed_interval(WS_PING_INTERVAL).await;
     let mut stats_interval = make_delayed_interval(WS_STATS_INTERVAL).await;
     let mut blocking_tick = make_delayed_interval(WS_BLOCKING_TICK_INTERVAL).await;
 
     loop {
         tokio::select! {
+            () = wait_shutdown(&mut shutdown_rx) => {
+                send_close_policy(&mut socket, "server shutting down").await;
+                break;
+            }
             recv = recv_live(&mut session.live_rx), if session.live_rx.is_some() => {
                 match recv {
                     Ok(event) => {

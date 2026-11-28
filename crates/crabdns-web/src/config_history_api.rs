@@ -172,6 +172,8 @@ pub(crate) async fn apply_snapshot_rollback(
     id: &str,
     reason: &str,
 ) -> Result<ConfigResponse, (StatusCode, Json<ApiError>)> {
+    let _cfg_guard = state.app.storage.config_lock().lock().await;
+    let _client_guard = state.app.storage.client_lock().lock().await;
     let id_owned = id.to_string();
     let reason_owned = reason.to_string();
     let storage = Arc::clone(&state.app.storage);
@@ -256,7 +258,13 @@ pub(crate) async fn apply_snapshot_rollback(
         dhcp_table_opt,
     );
 
+    let auth_changed = current.web_auth_enabled != next.web_auth_enabled
+        || current.web_username != next.web_username
+        || current.web_password_hash != next.web_password_hash;
     let response = ConfigResponse::from(&next);
     state.app.config.store(Arc::new(next));
+    if auth_changed {
+        state.sessions.clear_all();
+    }
     Ok(response)
 }

@@ -148,7 +148,7 @@ fn write_upstream_metrics(out: &mut String, upstreams: &[UpstreamStatus]) {
          # TYPE crabdns_upstream_failures_total counter"
     );
     for u in upstreams {
-        let ep = escape_label(&u.endpoint);
+        let ep = escape_label(&redact_endpoint_label(&u.endpoint));
         let _ = writeln!(
             out,
             "crabdns_upstream_healthy{{endpoint=\"{ep}\"}} {}\n\
@@ -161,6 +161,19 @@ fn write_upstream_metrics(out: &mut String, upstreams: &[UpstreamStatus]) {
             u.total_failures
         );
     }
+}
+
+fn redact_endpoint_label(raw: &str) -> String {
+    if let Some(scheme_pos) = raw.find("://") {
+        let after_scheme = &raw[scheme_pos + 3..];
+        if let Some(path_pos) = after_scheme.find(['/', '?'])
+            && path_pos > 0
+            && after_scheme.len() > path_pos + 1
+        {
+            return format!("{}://{}/*", &raw[..scheme_pos], &after_scheme[..path_pos]);
+        }
+    }
+    raw.to_string()
 }
 
 fn escape_label(val: &str) -> String {

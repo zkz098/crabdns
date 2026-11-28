@@ -205,6 +205,7 @@ fn apply_setup_dns(
 
 pub async fn complete_setup(
     State(state): State<RouterState>,
+    is_tls: Option<Extension<crate::auth::IsTls>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(payload): Json<SetupCompletePayload>,
@@ -240,7 +241,12 @@ pub async fn complete_setup(
 
     let auth_enabled = next.web_auth_enabled;
     let username = next.web_username.clone();
-    let secure_cookie = is_https_request(&next.trusted_proxies, connect_info.as_ref(), &headers);
+    let secure_cookie = is_https_request(
+        is_tls.is_some_and(|t| t.0.0),
+        &next.trusted_proxies,
+        connect_info.as_ref(),
+        &headers,
+    );
     state.app.config.store(Arc::new(next));
 
     let mut resp = Json(SetupCompleteResponse {

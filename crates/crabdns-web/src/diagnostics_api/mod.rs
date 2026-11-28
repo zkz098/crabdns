@@ -25,9 +25,39 @@ pub async fn run_system_diagnostics(
     let cfg = state.app.config.load();
     let listen_dns = cfg.bootstrap.listen_dns;
 
-    let mdns_item = checks_core::check_mdns_port_conflict(listen_dns);
+    let cfg_blocking = std::sync::Arc::clone(&cfg);
+    let tls_reloader = state.app.tls_reloader.clone();
+    let (mdns_item, system_dns_item, tls_item, local_sources_item, storage_item) =
+        tokio::task::spawn_blocking(move || {
+            (
+                checks_core::check_mdns_port_conflict(listen_dns),
+                checks_extended::check_system_dns_takeover(listen_dns),
+                checks_extended::check_tls_cert_health(&cfg_blocking, tls_reloader.as_deref()),
+                checks_extended::check_local_data_sources(&cfg_blocking),
+                checks_extended::check_data_dir_storage(&cfg_blocking),
+            )
+        })
+        .await
+        .unwrap_or_else(|err| {
+            let fallback = DiagnosticItem {
+                id: "diagnostics_blocking_error".to_string(),
+                category: DiagnosticCategory::Storage,
+                status: DiagnosticStatus::Warn,
+                summary: format!("Diagnostics worker error: {err}"),
+                detail: None,
+                hint: None,
+                action_tab: None,
+            };
+            (
+                fallback.clone(),
+                fallback.clone(),
+                fallback.clone(),
+                fallback.clone(),
+                fallback,
+            )
+        });
+
     let loopback_item = checks_core::check_loopback_probe(listen_dns).await;
-    let system_dns_item = checks_extended::check_system_dns_takeover(listen_dns);
     let drops_item = checks_core::check_udp_inflight_drops(&state);
     let upstream_item = checks_core::check_upstream_health(&state);
     let bootstrap_item = checks_core::check_bootstrap_dns(&cfg.upstreams, &cfg.bootstrap_dns).await;
@@ -38,11 +68,8 @@ pub async fn run_system_diagnostics(
         &cfg.split_dns,
     );
     let auth_item = checks_core::check_webui_auth(cfg.web_auth_enabled, &cfg.web_password_hash);
-    let tls_item = checks_extended::check_tls_cert_health(&cfg, state.app.tls_reloader.as_deref());
     let open_resolver_item = checks_extended::check_open_resolver_risk(&cfg);
     let dnssec_clock_item = checks_extended::check_dnssec_and_clock(&cfg);
-    let local_sources_item = checks_extended::check_local_data_sources(&cfg);
-    let storage_item = checks_extended::check_data_dir_storage(&cfg);
     let cache_item = checks_extended::check_cache_config(&cfg, &state);
 
     let items = vec![

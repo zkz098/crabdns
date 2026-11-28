@@ -27,6 +27,7 @@ pub(crate) struct ResolvedUpstreamRoute {
     pub pool: Arc<UpstreamPool>,
     pub cache_scope: Option<String>,
     pub is_local_route: bool,
+    pub use_recursor: bool,
     pub upstream_policy: Option<Arc<CompiledUpstreamPolicy>>,
     pub fallbacks: Vec<RouteTarget>,
     pub fallback_on_nxdomain: bool,
@@ -177,6 +178,7 @@ impl DnsPipeline {
             pool: self.upstream.load_full(),
             cache_scope: policy.and_then(|p| p.upstream_policy_scope.clone()),
             is_local_route: false,
+            use_recursor: policy.is_none_or(|p| p.upstream_pool.is_none()),
             upstream_policy: policy.map(|p| Arc::clone(&p.upstream_policy)),
             fallbacks: Vec::new(),
             fallback_on_nxdomain: false,
@@ -199,6 +201,7 @@ impl DnsPipeline {
             pool: Arc::clone(pool),
             cache_scope: None,
             is_local_route: true,
+            use_recursor: false,
             upstream_policy: policy.map(|p| Arc::clone(&p.upstream_policy)),
             fallbacks: Vec::new(),
             fallback_on_nxdomain: false,
@@ -273,6 +276,7 @@ impl DnsPipeline {
             pool: primary.pool,
             cache_scope,
             is_local_route,
+            use_recursor: false,
             upstream_policy: Some(merged_policy),
             fallbacks,
             fallback_on_nxdomain: plan.fallback_on_nxdomain,
@@ -308,7 +312,7 @@ impl DnsPipeline {
                 .await;
         }
 
-        if route.cache_scope.is_none()
+        if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
             return recursor
@@ -417,7 +421,7 @@ impl DnsPipeline {
                 .await;
         }
 
-        if route.cache_scope.is_none()
+        if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
             return recursor
@@ -620,6 +624,7 @@ fn build_client_route(policy: Option<&ResolvedClientPolicy>) -> Option<ResolvedU
         pool: Arc::clone(pool),
         cache_scope: Some(scope.clone()),
         is_local_route: pool.has_private_endpoint(),
+        use_recursor: false,
         upstream_policy: Some(Arc::clone(&p.upstream_policy)),
         fallbacks: Vec::new(),
         fallback_on_nxdomain: false,

@@ -5,7 +5,6 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use foldhash::fast::RandomState;
-use hickory_proto::op::{Message, ResponseCode};
 
 use crate::clock::monotonic_now_ms;
 
@@ -151,6 +150,10 @@ impl ResponseRateLimiter {
         RrlDecision::Drop
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.config.load().enabled
+    }
+
     pub fn prune_stale(&self) {
         let before = self.buckets.len();
         let now = Instant::now();
@@ -164,18 +167,20 @@ impl ResponseRateLimiter {
 }
 
 pub fn classify_response_category(resp_bytes: &[u8]) -> RrlCategory {
-    let Ok(msg) = Message::from_vec(resp_bytes) else {
+    if resp_bytes.len() < 12 {
         return RrlCategory::Error;
-    };
-    match msg.response_code {
-        ResponseCode::NoError => {
-            if msg.answers.is_empty() {
+    }
+    let rcode = resp_bytes[3] & 0x0F;
+    let ancount = u16::from_be_bytes([resp_bytes[6], resp_bytes[7]]);
+    match rcode {
+        0 => {
+            if ancount == 0 {
                 RrlCategory::NoData
             } else {
                 RrlCategory::Normal
             }
         }
-        ResponseCode::NXDomain => RrlCategory::NxDomain,
+        3 => RrlCategory::NxDomain,
         _ => RrlCategory::Error,
     }
 }

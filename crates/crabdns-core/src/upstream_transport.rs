@@ -101,7 +101,7 @@ pub(crate) fn parse_socket_addr(input: &str, default_port: u16) -> Result<Socket
 
 pub(crate) fn split_host_port(input: &str, default_port: u16) -> (String, u16) {
     if let Some((host, port_str)) = input.rsplit_once(':')
-        && !host.contains(']')
+        && !host.contains(':')
         && let Ok(port) = port_str.parse::<u16>()
     {
         return (host.to_string(), port);
@@ -404,11 +404,18 @@ pub(crate) fn build_h3_client_config() -> Result<quinn::ClientConfig> {
     build_quic_client_config(b"h3", "DoH3")
 }
 
+pub(crate) fn shared_root_certs() -> Arc<RootCertStore> {
+    static ROOTS: std::sync::LazyLock<Arc<RootCertStore>> = std::sync::LazyLock::new(|| {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(roots)
+    });
+    Arc::clone(&ROOTS)
+}
+
 fn build_quic_client_config(alpn: &[u8], proto_name: &str) -> Result<quinn::ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut tls_config = RustlsClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(shared_root_certs())
         .with_no_client_auth();
     tls_config.alpn_protocols = vec![alpn.to_vec()];
     let quic_crypto = QuicClientConfig::try_from(tls_config)
@@ -470,8 +477,9 @@ pub(crate) async fn try_exchange_doq_pooled(
         if conn.close_reason().is_some() {
             continue;
         }
+        // Re-insert immediately so concurrent queries multiplex over the same QUIC connection.
+        pool.put(conn.clone());
         if let Ok(resp) = doq_roundtrip(&conn, query_wire).await {
-            pool.put(conn);
             return Some(resp);
         }
     }
@@ -522,6 +530,7 @@ async fn exchange_doq_one(
     Ok(resp)
 }
 
+#[derive(Clone)]
 pub(crate) struct H3Session {
     conn: quinn::Connection,
     send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -596,8 +605,9 @@ pub(crate) async fn try_exchange_h3_pooled(
         if session.conn.close_reason().is_some() {
             continue;
         }
+        // Re-insert immediately so concurrent queries multiplex over the same H3 connection.
+        pool.put(session.clone());
         if let Ok(resp) = h3_roundtrip(&mut session.send_request, uri, query_wire).await {
-            pool.put(session);
             return Some(resp);
         }
     }

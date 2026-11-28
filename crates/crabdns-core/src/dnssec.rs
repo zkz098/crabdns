@@ -238,34 +238,65 @@ impl DnssecValidator {
             return self.check_unsigned_response(msg, upstream, now_secs).await;
         }
 
-        for (sig_record, rrsig) in rrsigs {
-            let input = rrsig.input();
-            let signer = normalize_zone(&input.signer_name.to_ascii());
-            let Ok(keys) = self.resolve_zone_keys(&signer, upstream, now_secs).await else {
-                return ValidationOutcome::Bogus;
-            };
-            let Some(keys) = keys else {
-                return ValidationOutcome::Bogus;
-            };
+        // Collect every distinct non-RRSIG RRset in answers so unsigned injections cannot sneak in.
+        let mut rrset_keys: Vec<(&Name, RecordType, DNSClass)> = Vec::new();
+        for rec in &msg.answers {
+            let rtype = rec.record_type();
+            if rtype == RecordType::RRSIG {
+                continue;
+            }
+            if !rrset_keys
+                .iter()
+                .any(|(n, t, c)| *n == &rec.name && *t == rtype && *c == rec.dns_class)
+            {
+                rrset_keys.push((&rec.name, rtype, rec.dns_class));
+            }
+        }
+        if rrset_keys.is_empty() {
+            return ValidationOutcome::Bogus;
+        }
+
+        for (rr_name, rtype, dns_class) in rrset_keys {
             let covered: Vec<&Record> = msg
                 .answers
                 .iter()
                 .filter(|r| {
-                    r.name == sig_record.name
-                        && r.record_type() == input.type_covered
-                        && r.dns_class == sig_record.dns_class
+                    r.name == *rr_name && r.record_type() == rtype && r.dns_class == dns_class
                 })
                 .collect();
-            if covered.is_empty()
-                || !verify_rrset_with_keys(
+            let matching_sigs: Vec<_> = rrsigs
+                .iter()
+                .filter(|(sig_record, rrsig)| {
+                    sig_record.name == *rr_name
+                        && sig_record.dns_class == dns_class
+                        && rrsig.input().type_covered == rtype
+                        && rrsig.input().signer_name.zone_of(&sig_record.name)
+                })
+                .collect();
+            if matching_sigs.is_empty() {
+                return ValidationOutcome::Bogus;
+            }
+
+            let mut verified = false;
+            for (sig_record, rrsig) in matching_sigs {
+                let signer = normalize_zone(&rrsig.input().signer_name.to_ascii());
+                let Ok(Some(keys)) = self.resolve_zone_keys(&signer, upstream, now_secs).await
+                else {
+                    continue;
+                };
+                if verify_rrset_with_keys(
                     &sig_record.name,
                     sig_record.dns_class,
                     rrsig,
                     &covered,
                     &keys,
                     now_secs,
-                )
-            {
+                ) {
+                    verified = true;
+                    break;
+                }
+            }
+            if !verified {
                 return ValidationOutcome::Bogus;
             }
         }
@@ -548,7 +579,21 @@ impl DnssecValidator {
         let ds_resp = query_upstream_dnssec(upstream, &child_name, RecordType::DS).await?;
         let ds_list = extract_ds(&ds_resp.answers, &child_name);
         if ds_list.is_empty() {
-            return Ok(None);
+            // RFC 4035 Section 5.2: absence of DS must be authenticated by parent NSEC/NSEC3 proof.
+            return match crate::dnssec_nsec::validate_negative_response(
+                &ds_resp,
+                &child_name,
+                RecordType::DS,
+                parent_keys,
+                now_secs,
+                verify_rrset_with_keys,
+            ) {
+                crate::dnssec_nsec::NegativeOutcome::Secure
+                | crate::dnssec_nsec::NegativeOutcome::Insecure => Ok(None),
+                crate::dnssec_nsec::NegativeOutcome::Bogus => Err(CoreError::Protocol(format!(
+                    "DS absence proof failed for {child}"
+                ))),
+            };
         }
 
         let ds_records: Vec<&Record> = ds_resp

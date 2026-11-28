@@ -18,7 +18,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -393,14 +393,14 @@ impl HttpsTlsListener {
     ) -> std::io::Result<(Self, SocketAddr, JoinHandle<()>)> {
         let local_addr = tcp_listener.local_addr()?;
         let (tx, rx) = mpsc::channel(HTTPS_MAX_HANDSHAKES);
-        let limiter = Arc::new(Semaphore::new(HTTPS_MAX_HANDSHAKES));
+        let limiter = crate::listeners::IpConnLimiter::new(HTTPS_MAX_HANDSHAKES, 64);
 
         let accept_task = tokio::spawn(async move {
             let mut handshakes = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -411,7 +411,7 @@ impl HttpsTlsListener {
                             continue;
                         };
                         let _ = stream.set_nodelay(true);
-                        let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
+                        let Some(guard) = limiter.try_acquire(peer.ip()) else {
                             tracing::warn!(peer = %peer, "HTTPS TLS handshake rejected: capacity reached");
                             drop(stream);
                             continue;
@@ -419,15 +419,17 @@ impl HttpsTlsListener {
                         let tls = acceptor.load_full();
                         let tx_inner = tx.clone();
                         handshakes.spawn(async move {
+                            let _guard = guard;
                             let handshake_res = tokio::time::timeout(
                                 HTTPS_HANDSHAKE_TIMEOUT,
                                 tls.accept(stream),
                             )
                             .await;
-                            drop(permit);
                             match handshake_res {
                                 Ok(Ok(tls_stream)) => {
-                                    let _ = tx_inner.send((tls_stream, peer)).await;
+                                    if tx_inner.try_send((tls_stream, peer)).is_err() {
+                                        tracing::debug!(peer = %peer, "HTTPS TLS accept queue full; dropping");
+                                    }
                                 }
                                 Ok(Err(err)) => {
                                     tracing::debug!(peer = %peer, error = %err, "HTTPS TLS handshake failed");

@@ -515,10 +515,50 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
         .unwrap_or(current.rrl_responses_per_second);
     next.rrl_slip = payload.rrl_slip.unwrap_or(current.rrl_slip);
     next.rrl_window_secs = payload.rrl_window_secs.unwrap_or(current.rrl_window_secs);
-    if let Some(cf_cdn) = payload.cf_cdn {
-        if let Some(recursive) = payload.recursive {
-            next.recursive = recursive;
+    next.acme_enabled = payload.acme_enabled.unwrap_or(current.acme_enabled);
+    if let Some(domains) = payload.acme_domains {
+        next.acme_domains = clean_string_list(domains);
+    }
+    next.acme_email = merge_opt_string(payload.acme_email, current.acme_email.as_deref());
+    if let Some(dir) = payload.acme_directory_url {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            next.acme_directory_url = trimmed.to_string();
         }
+    }
+    if let Some(challenge) = payload.acme_challenge_type {
+        next.acme_challenge_type = challenge;
+    }
+    if let Some(listen_raw) = payload.acme_http_listen {
+        let trimmed = listen_raw.trim();
+        next.acme_http_listen = if trimmed.is_empty() {
+            None
+        } else {
+            trimmed.parse().ok().or(current.acme_http_listen)
+        };
+    }
+    if let Some(days) = payload.acme_renew_before_days {
+        next.acme_renew_before_days = days.clamp(1, 60);
+    }
+    if let Some(profile) = payload.storage_profile {
+        next.storage_profile = profile;
+    }
+    if let Some(min_free) = payload.disk_min_free_mb {
+        next.disk_min_free_mb = min_free;
+    }
+    if let Some(serve_stale) = payload.serve_stale_enabled {
+        next.serve_stale_enabled = serve_stale;
+    }
+    if let Some(strict_clock) = payload.dnssec_strict_clock {
+        next.dnssec_strict_clock = strict_clock;
+    }
+    if let Some(auto_rollover) = payload.dnssec_auto_rollover {
+        next.dnssec_auto_rollover = auto_rollover;
+    }
+    if let Some(recursive) = payload.recursive {
+        next.recursive = recursive;
+    }
+    if let Some(cf_cdn) = payload.cf_cdn {
         next.cf_cdn = cf_cdn;
     }
 }

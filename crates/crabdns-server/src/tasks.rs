@@ -51,8 +51,8 @@ pub fn spawn_log_prune_task(
         let mut interval = delay_interval(Duration::from_secs(120));
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -99,8 +99,8 @@ pub fn spawn_subscription_refresh_task(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -140,8 +140,8 @@ pub fn spawn_hosts_watch_task(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -193,8 +193,8 @@ pub fn spawn_dhcp_lease_refresh_task(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -246,8 +246,8 @@ pub fn spawn_neighbor_watch_task(
         let mut interval = delay_interval(Duration::from_secs(30));
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -271,6 +271,8 @@ pub fn spawn_mdns_listener_task(
     tokio::spawn(async move {
         let mut sock_v4: Option<tokio::net::UdpSocket> = None;
         let mut sock_v6: Option<tokio::net::UdpSocket> = None;
+        let mut last_v4_attempt: Option<tokio::time::Instant> = None;
+        let mut last_v6_attempt: Option<tokio::time::Instant> = None;
         let notify = pipeline.mdns_notify();
         let mut buf_v4 = [0_u8; 4096];
         let mut buf_v6 = [0_u8; 4096];
@@ -279,9 +281,11 @@ pub fn spawn_mdns_listener_task(
             if !config.load().mdns_enabled {
                 sock_v4 = None;
                 sock_v6 = None;
+                last_v4_attempt = None;
+                last_v6_attempt = None;
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -290,7 +294,11 @@ pub fn spawn_mdns_listener_task(
                 continue;
             }
 
-            if sock_v4.is_none() {
+            let now = tokio::time::Instant::now();
+            if sock_v4.is_none()
+                && last_v4_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                last_v4_attempt = Some(now);
                 match bind_multicast_v4(std::net::Ipv4Addr::new(224, 0, 0, 251), 5353) {
                     Ok(sock) => sock_v4 = Some(sock),
                     Err(err) => {
@@ -299,18 +307,21 @@ pub fn spawn_mdns_listener_task(
                 }
             }
             if sock_v6.is_none()
-                && let Ok(sock) = bind_multicast_v6(
+                && last_v6_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                last_v6_attempt = Some(now);
+                if let Ok(sock) = bind_multicast_v6(
                     std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
                     5353,
-                )
-            {
-                sock_v6 = Some(sock);
+                ) {
+                    sock_v6 = Some(sock);
+                }
             }
 
             if sock_v4.is_none() && sock_v6.is_none() {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -320,8 +331,8 @@ pub fn spawn_mdns_listener_task(
             }
 
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -357,6 +368,8 @@ pub fn spawn_llmnr_listener_task(
     tokio::spawn(async move {
         let mut sock_v4: Option<tokio::net::UdpSocket> = None;
         let mut sock_v6: Option<tokio::net::UdpSocket> = None;
+        let mut last_v4_attempt: Option<tokio::time::Instant> = None;
+        let mut last_v6_attempt: Option<tokio::time::Instant> = None;
         let notify = pipeline.llmnr_notify();
         let mut buf_v4 = [0_u8; 4096];
         let mut buf_v6 = [0_u8; 4096];
@@ -365,9 +378,11 @@ pub fn spawn_llmnr_listener_task(
             if !config.load().llmnr_enabled {
                 sock_v4 = None;
                 sock_v6 = None;
+                last_v4_attempt = None;
+                last_v6_attempt = None;
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -376,7 +391,11 @@ pub fn spawn_llmnr_listener_task(
                 continue;
             }
 
-            if sock_v4.is_none() {
+            let now = tokio::time::Instant::now();
+            if sock_v4.is_none()
+                && last_v4_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                last_v4_attempt = Some(now);
                 match bind_multicast_v4(std::net::Ipv4Addr::new(224, 0, 0, 252), 5355) {
                     Ok(sock) => sock_v4 = Some(sock),
                     Err(err) => {
@@ -385,18 +404,21 @@ pub fn spawn_llmnr_listener_task(
                 }
             }
             if sock_v6.is_none()
-                && let Ok(sock) = bind_multicast_v6(
+                && last_v6_attempt.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60))
+            {
+                last_v6_attempt = Some(now);
+                if let Ok(sock) = bind_multicast_v6(
                     std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x0001, 0x0003),
                     5355,
-                )
-            {
-                sock_v6 = Some(sock);
+                ) {
+                    sock_v6 = Some(sock);
+                }
             }
 
             if sock_v4.is_none() && sock_v6.is_none() {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
                             break;
                         }
                     }
@@ -406,8 +428,8 @@ pub fn spawn_llmnr_listener_task(
             }
 
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -496,8 +518,8 @@ pub fn spawn_cache_persist_task(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -548,8 +570,8 @@ pub fn spawn_tls_watch_task(
         interval.tick().await;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -597,8 +619,8 @@ pub fn spawn_sighup_task(
     Some(tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -667,8 +689,8 @@ pub fn spawn_acme_renew_task(
         let reloader: Arc<dyn TlsReloader> = tls_manager;
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
@@ -689,6 +711,84 @@ pub fn spawn_acme_renew_task(
     })
 }
 
+struct AcmeGuardedStream {
+    inner: tokio::net::TcpStream,
+    _guard: crate::listeners::IpConnGuard,
+}
+
+impl tokio::io::AsyncRead for AcmeGuardedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for AcmeGuardedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct AcmeLimitedListener {
+    inner: tokio::net::TcpListener,
+    limiter: crate::listeners::IpConnLimiter,
+}
+
+impl axum::serve::Listener for AcmeLimitedListener {
+    type Io = AcmeGuardedStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.inner.accept().await {
+                Ok((stream, addr)) => {
+                    let _ = stream.set_nodelay(true);
+                    if let Some(guard) = self.limiter.try_acquire(addr.ip()) {
+                        return (
+                            AcmeGuardedStream {
+                                inner: stream,
+                                _guard: guard,
+                            },
+                            addr,
+                        );
+                    }
+                    tracing::warn!(peer = %addr, "ACME HTTP-01 connection rejected: limit reached");
+                    drop(stream);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "ACME HTTP-01 accept error; backing off");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
 pub async fn start_acme_http_listener(
     addr: Option<std::net::SocketAddr>,
     store: AcmeHttpChallengeStore,
@@ -697,7 +797,11 @@ pub async fn start_acme_http_listener(
     let Some(bind_addr) = addr else {
         return Ok(None);
     };
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let inner = tokio::net::TcpListener::bind(bind_addr).await?;
+    let listener = AcmeLimitedListener {
+        inner,
+        limiter: crate::listeners::IpConnLimiter::new(64, 16),
+    };
     let app = axum::Router::new().route(
         "/.well-known/acme-challenge/{token}",
         axum::routing::get(
@@ -767,8 +871,8 @@ pub fn spawn_cf_cdn_speedtest_task(
             }
 
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }

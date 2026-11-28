@@ -169,7 +169,16 @@ fn validate_nsec_negative(
                 .type_bit_maps()
                 .any(|t| t == qtype || t == RecordType::CNAME);
         }
-        // Empty non-terminal or wildcard NODATA: qname is covered and wildcard has no qtype.
+        // Empty non-terminal NODATA (RFC 6840 Section 4.1): an NSEC covering qname has a
+        // next_domain_name that is a strict descendant of qname.
+        if nsecs.iter().any(|(owner, nsec)| {
+            nsec_covers(owner, nsec.next_domain_name(), qname)
+                && qname.zone_of(nsec.next_domain_name())
+                && cmp_canonical_name(qname, nsec.next_domain_name()) != Ordering::Equal
+        }) {
+            return true;
+        }
+        // Wildcard NODATA: qname is covered and wildcard has no qtype.
         let qname_covered = nsecs
             .iter()
             .any(|(owner, nsec)| nsec_covers(owner, nsec.next_domain_name(), qname));
@@ -227,11 +236,20 @@ fn validate_nsec3_negative(
     let Some((_, first)) = nsec3s.first() else {
         return NegativeOutcome::Bogus;
     };
-    if first.iterations() > MAX_NSEC3_ITERATIONS {
+    if first.hash_algorithm() != hickory_proto::dnssec::Nsec3HashAlgorithm::SHA1
+        || first.iterations() > MAX_NSEC3_ITERATIONS
+    {
         return NegativeOutcome::Insecure;
     }
     let salt = first.salt();
     let iterations = first.iterations();
+    if nsec3s.iter().any(|(_, rec)| {
+        rec.hash_algorithm() != first.hash_algorithm()
+            || rec.salt() != salt
+            || rec.iterations() != iterations
+    }) {
+        return NegativeOutcome::Bogus;
+    }
 
     let Some(qhash) = nsec3_hash(qname, salt, iterations) else {
         return NegativeOutcome::Bogus;
@@ -277,9 +295,12 @@ fn validate_nsec3_negative(
     let Some(wc_hash) = nsec3_hash(&wildcard, salt, iterations) else {
         return NegativeOutcome::Bogus;
     };
-    let wc_covered = find_nsec3_covering(nsec3s, &wc_hash).is_some() || nc_cover.opt_out();
+    let wc_covered = find_nsec3_covering(nsec3s, &wc_hash).is_some();
     if wc_covered {
         NegativeOutcome::Secure
+    } else if nc_cover.opt_out() {
+        // RFC 5155 Section 7.2.6 / 8.5: Opt-Out span cannot prove non-existence; treat as Insecure.
+        NegativeOutcome::Insecure
     } else {
         NegativeOutcome::Bogus
     }

@@ -139,6 +139,10 @@ impl DnsPipeline {
         Ok(())
     }
 
+    pub fn swap_recursor(&self, recursor: Option<Arc<BuiltinRecursor>>) {
+        self.recursor.store(recursor);
+    }
+
     pub fn set_llmnr_enabled(&self, enabled: bool) {
         self.llmnr_enabled.store(enabled, Ordering::Relaxed);
         self.llmnr_notify.notify_waiters();
@@ -177,7 +181,9 @@ impl DnsPipeline {
         meta: &LogMeta,
     ) -> Result<Option<Vec<u8>>> {
         if self.mdns_enabled.load(Ordering::Relaxed)
-            && (is_local_domain(&meta.domain) || meta.qtype == RecordType::PTR)
+            && (is_local_domain(&meta.domain)
+                || (meta.qtype == RecordType::PTR
+                    && crate::lan::is_private_ptr_domain(&meta.domain)))
             && let Some(matched) = self
                 .mdns_resolver
                 .resolve_forward(&meta.domain, meta.qtype)
@@ -197,7 +203,9 @@ impl DnsPipeline {
         }
 
         if self.llmnr_enabled.load(Ordering::Relaxed)
-            && (!meta.domain.contains('.') || meta.qtype == RecordType::PTR)
+            && (!meta.domain.contains('.')
+                || (meta.qtype == RecordType::PTR
+                    && crate::lan::is_private_ptr_domain(&meta.domain)))
             && let Some(matched) = self
                 .llmnr_resolver
                 .resolve_forward(&meta.domain, meta.qtype)

@@ -109,8 +109,8 @@ pub async fn run_doh3_server(
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -163,20 +163,27 @@ async fn handle_doh3_connection(
         loaded_cfg.ddr_hostname.as_deref(),
     );
 
-    let Ok(mut h3_conn) = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await else {
+    let Ok(Ok(mut h3_conn)) = tokio::time::timeout(
+        idle_timeout,
+        h3::server::Connection::new(h3_quinn::Connection::new(conn)),
+    )
+    .await
+    else {
         return;
     };
 
     let mut stream_tasks = JoinSet::new();
     let stream_limiter = Arc::new(tokio::sync::Semaphore::new(MAX_DOH3_STREAMS_PER_CONN));
+    let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
+            () = tokio::time::sleep_until(conn_deadline) => break,
             Some(_) = stream_tasks.join_next(), if !stream_tasks.is_empty() => {}
             req_res = h3_conn.accept() => {
                 let Ok(Some(resolver)) = req_res else {
@@ -190,7 +197,9 @@ async fn handle_doh3_connection(
                 let cid = sni_client_id.clone();
                 stream_tasks.spawn(async move {
                     let _permit = permit;
-                    let Ok((req, stream)) = resolver.resolve_request().await else {
+                    let Ok(Ok((req, stream))) =
+                        tokio::time::timeout(idle_timeout, resolver.resolve_request()).await
+                    else {
                         return;
                     };
                     handle_doh3_request(req, stream, peer, cfg, pipe, cid).await;
@@ -324,15 +333,20 @@ where
     S: h3::quic::RecvStream,
 {
     let mut out = Vec::new();
-    while let Ok(Some(mut chunk)) = stream.recv_data().await {
-        let remaining = chunk.remaining();
-        if out.len().saturating_add(remaining) > MAX_DOH3_PACKET_BYTES {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    let read_fut = async {
+        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+            let remaining = chunk.remaining();
+            if out.len().saturating_add(remaining) > MAX_DOH3_PACKET_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let bytes = chunk.copy_to_bytes(remaining);
+            out.extend_from_slice(&bytes);
         }
-        let bytes = chunk.copy_to_bytes(remaining);
-        out.extend_from_slice(&bytes);
-    }
-    Ok(out)
+        Ok(out)
+    };
+    tokio::time::timeout(DOH3_QUERY_TIMEOUT, read_fut)
+        .await
+        .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
 }
 
 async fn send_dns_response<S>(stream: &mut RequestStream<S, Bytes>, body: Vec<u8>)
@@ -347,18 +361,24 @@ where
     else {
         return;
     };
-    if stream.send_response(resp).await.is_ok() {
-        let _ = stream.send_data(Bytes::from(body)).await;
-    }
-    let _ = stream.finish().await;
+    let _ = tokio::time::timeout(DOH3_QUERY_TIMEOUT, async {
+        if stream.send_response(resp).await.is_ok() {
+            let _ = stream.send_data(Bytes::from(body)).await;
+        }
+        let _ = stream.finish().await;
+    })
+    .await;
 }
 
 async fn send_empty_status<S>(stream: &mut RequestStream<S, Bytes>, status: StatusCode)
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    if let Ok(resp) = Response::builder().status(status).body(()) {
-        let _ = stream.send_response(resp).await;
-    }
-    let _ = stream.finish().await;
+    let _ = tokio::time::timeout(DOH3_QUERY_TIMEOUT, async {
+        if let Ok(resp) = Response::builder().status(status).body(()) {
+            let _ = stream.send_response(resp).await;
+        }
+        let _ = stream.finish().await;
+    })
+    .await;
 }

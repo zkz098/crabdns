@@ -249,22 +249,25 @@ fn is_china_timezone_or_locale(
 /// Detect whether the current host appears to be deployed in mainland China
 /// based on system timezone and locale signals.
 pub(crate) fn is_china_deployment() -> bool {
-    let tz_env = std::env::var("TZ").ok();
-    let localtime_target = std::fs::read_link("/etc/localtime")
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok());
-    let etc_timezone = std::fs::read_to_string("/etc/timezone").ok();
-    let locale_env = std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LANG").ok());
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let tz_env = std::env::var("TZ").ok();
+        let localtime_target = std::fs::read_link("/etc/localtime")
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok());
+        let etc_timezone = std::fs::read_to_string("/etc/timezone").ok();
+        let locale_env = std::env::var("LC_ALL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("LANG").ok());
 
-    is_china_timezone_or_locale(
-        tz_env.as_deref(),
-        localtime_target.as_deref(),
-        etc_timezone.as_deref(),
-        locale_env.as_deref(),
-    )
+        is_china_timezone_or_locale(
+            tz_env.as_deref(),
+            localtime_target.as_deref(),
+            etc_timezone.as_deref(),
+            locale_env.as_deref(),
+        )
+    })
 }
 
 fn default_manifest_urls(prefer_mirror: bool) -> Vec<String> {

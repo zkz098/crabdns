@@ -171,13 +171,15 @@ impl AcmeManager {
             return Err("acme_domains must contain at least one domain".to_string());
         }
 
+        let busy_guard = AcmeBusyGuard {
+            manager: self,
+            pipeline,
+        };
         self.in_progress.store(true, Ordering::Relaxed);
         let res = self
             .run_acme_order(cfg, &domains, pipeline, tls_reloader)
             .await;
-        self.in_progress.store(false, Ordering::Relaxed);
-        self.http_challenges.clear();
-        pipeline.clear_acme_dns_challenges();
+        drop(busy_guard);
 
         match res {
             Ok(()) => {
@@ -313,11 +315,28 @@ impl AcmeManager {
     }
 }
 
+struct AcmeBusyGuard<'a> {
+    manager: &'a AcmeManager,
+    pipeline: &'a DnsPipeline,
+}
+
+impl Drop for AcmeBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.in_progress.store(false, Ordering::Relaxed);
+        self.manager.http_challenges.clear();
+        self.pipeline.clear_acme_dns_challenges();
+    }
+}
+
 async fn load_or_create_account(
     account_path: &Path,
     directory_url: &str,
     email: Option<&str>,
 ) -> Result<Account, String> {
+    if !directory_url.starts_with("https://") {
+        return Err("ACME directory_url must use https://".to_string());
+    }
+    crate::subscriptions::validate_subscription_url_with_policy(directory_url, false)?;
     if account_path.is_file() {
         let raw = tokio::fs::read_to_string(account_path)
             .await
@@ -357,17 +376,28 @@ async fn load_or_create_account(
 }
 
 async fn write_pem_atomic(path: &Path, bytes: &[u8], secret: bool) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
     let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
     #[cfg(unix)]
     if secret {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).await;
+        opts.mode(0o600);
     }
     #[cfg(not(unix))]
     let _ = secret;
+    let mut file = opts
+        .open(&tmp)
+        .await
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("failed to flush {}: {e}", tmp.display()))?;
+    drop(file);
     tokio::fs::rename(&tmp, path)
         .await
         .map_err(|e| format!("failed to rename {}: {e}", path.display()))?;

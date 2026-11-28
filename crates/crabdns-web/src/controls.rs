@@ -5,9 +5,9 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
-use axum::response::Response;
-use crabdns_core::{FilterAction, FilterStats, QueryEvent, RewriteAction};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use crabdns_core::{FilterAction, FilterStats, RewriteAction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use ts_rs::TS;
@@ -264,16 +264,49 @@ pub async fn test_rule(
     }))
 }
 
-pub async fn ws_logs(ws: WebSocketUpgrade, State(state): State<RouterState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, state.app.live_tx.subscribe()))
+pub async fn ws_logs(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<RouterState>,
+) -> Response {
+    let auth_enabled = state.app.config.load().web_auth_enabled;
+    if !crate::auth::is_ws_origin_allowed(auth_enabled, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Invalid WebSocket origin" })),
+        )
+            .into_response();
+    }
+    let session_token = crate::auth::extract_token(&headers);
+    ws.on_upgrade(move |socket| handle_ws(socket, state, session_token))
 }
 
-async fn handle_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<QueryEvent>) {
+async fn wait_logs_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn handle_ws(mut socket: WebSocket, state: RouterState, session_token: Option<String>) {
+    let mut rx = state.app.live_tx.subscribe();
+    let mut shutdown_rx = state.shutdown_rx.clone();
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_interval.tick().await;
     loop {
         tokio::select! {
+            () = wait_logs_shutdown(&mut shutdown_rx) => {
+                break;
+            }
             recv = rx.recv() => {
                 match recv {
                     Ok(event) => {
@@ -302,6 +335,15 @@ async fn handle_ws(mut socket: WebSocket, mut rx: broadcast::Receiver<QueryEvent
                 }
             }
             _ = ping_interval.tick() => {
+                if state.app.config.load().web_auth_enabled
+                    && session_token
+                        .as_deref()
+                        .and_then(|t| state.sessions.validate(t))
+                        .is_none()
+                {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
                 if !matches!(
                     tokio::time::timeout(
                         WS_SEND_TIMEOUT,

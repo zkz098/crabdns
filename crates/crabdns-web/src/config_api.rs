@@ -679,13 +679,6 @@ pub async fn update_config(
         None
     };
 
-    if (tls_cert_path != current.tls_cert_path || tls_key_path != current.tls_key_path)
-        && let Some(reloader) = &state.app.tls_reloader
-        && let Err(err) = reloader.reload(tls_cert_path.as_deref(), tls_key_path.as_deref())
-    {
-        return Err(bad_request(err));
-    }
-
     let mut next = (*current).clone();
     next.upstreams = cleaned_upstreams;
     next.bootstrap_dns = bootstrap_dns;
@@ -777,6 +770,23 @@ pub async fn update_config(
     }
     apply_acme_updates(&mut next, acme_updates)?;
 
+    let next_recursor = if next.recursive.enabled {
+        Some(Arc::new(
+            crabdns_core::BuiltinRecursor::new(&next.recursive, payload.upstream_timeout_ms)
+                .map_err(|err| bad_request(err.to_string()))?,
+        ))
+    } else {
+        None
+    };
+
+    if (next.tls_cert_path != current.tls_cert_path || next.tls_key_path != current.tls_key_path)
+        && let Some(reloader) = &state.app.tls_reloader
+        && let Err(err) =
+            reloader.reload(next.tls_cert_path.as_deref(), next.tls_key_path.as_deref())
+    {
+        return Err(bad_request(err));
+    }
+
     // Phase 2: Persist config first, then atomically swap all runtime state.
     let storage = Arc::clone(&state.app.storage);
     let to_save = next.clone();
@@ -840,12 +850,7 @@ pub async fn update_config(
     pipe.set_rdns_enabled(rdns_enabled);
     pipe.set_safesearch(safesearch);
     pipe.set_blocked_services(blocked_services);
-    if let Err(err) = pipe.set_recursive(&next.recursive, payload.upstream_timeout_ms) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        ));
-    }
+    pipe.swap_recursor(next_recursor);
     let _ = pipe.reload_dns64(dns64_enabled, &dns64_prefixes);
     pipe.set_svcb_sanitization(svcb_strip_ech, svcb_strip_hints);
     pipe.reload_cf_cdn(next.cf_cdn.clone());

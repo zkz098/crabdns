@@ -11,7 +11,7 @@ use moka::sync::Cache;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::ClientConfig;
 
 use crate::clock::monotonic_now_ms;
 use crate::config::UpstreamStrategy;
@@ -417,10 +417,8 @@ impl UpstreamPool {
             .build()
             .map_err(|e| CoreError::Upstream(e.to_string()))?;
 
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_config = ClientConfig::builder()
-            .with_root_certificates(roots)
+            .with_root_certificates(crate::upstream_transport::shared_root_certs())
             .with_no_client_auth();
         let tls_connector = TlsConnector::from(Arc::new(tls_config));
         let doq_client_config = build_doq_client_config()?;

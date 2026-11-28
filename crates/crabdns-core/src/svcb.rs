@@ -70,7 +70,12 @@ pub fn sanitize_svcb_message(msg: &mut Message, opts: SvcbSanitizeOptions) -> bo
     }
     let ans_changed = sanitize_record_slice(&mut msg.answers, opts);
     let add_changed = sanitize_record_slice(&mut msg.additionals, opts);
-    ans_changed || add_changed
+    if ans_changed || add_changed {
+        msg.metadata.authentic_data = false;
+        true
+    } else {
+        false
+    }
 }
 
 /// Parses and sanitizes `HTTPS`/`SVCB` records in raw DNS wire bytes if needed.

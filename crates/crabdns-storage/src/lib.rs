@@ -99,6 +99,18 @@ impl StorageEngine {
             None => HashMap::new(),
         };
 
+        let initial_seq = match logs.iter().next_back() {
+            Some(guard) => match guard.key() {
+                Ok(key) if key.len() >= 16 => {
+                    let mut buf = [0_u8; 8];
+                    buf.copy_from_slice(&key[8..16]);
+                    u64::from_be_bytes(buf).saturating_add(1)
+                }
+                _ => 0,
+            },
+            None => 0,
+        };
+
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             effective_profile: preset.effective_profile,
@@ -107,7 +119,7 @@ impl StorageEngine {
             meta,
             sub_contents,
             dns_cache,
-            seq: AtomicU64::new(0),
+            seq: AtomicU64::new(initial_seq),
             total_queries: AtomicU64::new(persisted.total),
             blocked_queries: AtomicU64::new(persisted.blocked),
             cached_queries: AtomicU64::new(persisted.cached),
@@ -202,20 +214,23 @@ impl StorageEngine {
             batch.insert(&self.logs, key, value);
         }
 
-        let ts_bytes = {
-            let mut buckets = self
-                .hourly_buckets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut buckets_guard = self
+            .hourly_buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (next_buckets, ts_bytes) = {
+            let mut next_buckets = buckets_guard.clone();
             let mut max_bucket_ms = 0_u64;
             for event in events {
                 let ts_ms = event.timestamp.timestamp_millis().max(0).cast_unsigned();
                 let bucket_ms = (ts_ms / HOUR_MS) * HOUR_MS;
                 max_bucket_ms = max_bucket_ms.max(bucket_ms);
-                let point = buckets.entry(bucket_ms).or_insert_with(|| TimeSeriesPoint {
-                    timestamp_ms: bucket_ms,
-                    ..TimeSeriesPoint::default()
-                });
+                let point = next_buckets
+                    .entry(bucket_ms)
+                    .or_insert_with(|| TimeSeriesPoint {
+                        timestamp_ms: bucket_ms,
+                        ..TimeSeriesPoint::default()
+                    });
                 point.total = point.total.saturating_add(1);
                 match event.outcome {
                     QueryOutcome::Blocked => point.blocked = point.blocked.saturating_add(1),
@@ -226,9 +241,10 @@ impl StorageEngine {
                 }
             }
             let cutoff_ms = max_bucket_ms.saturating_sub(TIMESERIES_RETENTION_MS);
-            buckets.retain(|&k, _| k >= cutoff_ms);
-            let list: Vec<&TimeSeriesPoint> = buckets.values().collect();
-            serde_json::to_vec(&list)?
+            next_buckets.retain(|&k, _| k >= cutoff_ms);
+            let list: Vec<&TimeSeriesPoint> = next_buckets.values().collect();
+            let bytes = serde_json::to_vec(&list)?;
+            (next_buckets, bytes)
         };
 
         let counters = PersistedCounters {
@@ -256,6 +272,9 @@ impl StorageEngine {
         batch.insert(&self.meta, KEY_COUNTERS, serde_json::to_vec(&counters)?);
         batch.insert(&self.meta, KEY_TIMESERIES, ts_bytes);
         batch.commit()?;
+
+        *buckets_guard = next_buckets;
+        drop(buckets_guard);
 
         self.apply_in_memory_stats_without_buckets(
             events,
@@ -316,9 +335,17 @@ impl StorageEngine {
     pub fn clear_logs(&self) -> Result<usize> {
         const CHUNK_SIZE: usize = 4096;
         let mut removed = 0_usize;
+        let mut cursor: Option<fjall::Slice> = None;
         loop {
             let mut keys = Vec::new();
-            for guard in self.logs.iter() {
+            let iter = match cursor.as_ref() {
+                Some(last) => self.logs.range::<&[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Unbounded,
+                )),
+                None => self.logs.iter(),
+            };
+            for guard in iter {
                 keys.push(guard.key()?);
                 if keys.len() >= CHUNK_SIZE {
                     break;
@@ -327,6 +354,7 @@ impl StorageEngine {
             if keys.is_empty() {
                 break;
             }
+            cursor = keys.last().cloned();
             let chunk_len = keys.len();
             let mut batch = self.db.batch();
             for k in keys {
@@ -348,6 +376,10 @@ impl StorageEngine {
     }
 
     pub fn reset_stats(&self) -> Result<()> {
+        let mut buckets_guard = self
+            .hourly_buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut batch = self.db.batch();
         let zero_counters = PersistedCounters::default();
         batch.insert(
@@ -367,10 +399,7 @@ impl StorageEngine {
         self.blocked_counts.clear();
         self.client_counts.clear();
         self.client_stats.clear();
-        self.hourly_buckets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        buckets_guard.clear();
         Ok(())
     }
 
@@ -568,9 +597,17 @@ impl StorageEngine {
         const CHUNK_SIZE: usize = 4096;
         let end_key = encode_log_key(cutoff_ms, 0);
         let mut removed = 0_usize;
+        let mut cursor: Option<fjall::Slice> = None;
         loop {
             let mut keys = Vec::new();
-            for guard in self.logs.range(..end_key) {
+            let iter = match cursor.as_ref() {
+                Some(last) => self.logs.range::<&[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Excluded(end_key.as_slice()),
+                )),
+                None => self.logs.range(..end_key),
+            };
+            for guard in iter {
                 keys.push(guard.key()?);
                 if keys.len() >= CHUNK_SIZE {
                     break;
@@ -580,6 +617,7 @@ impl StorageEngine {
             if chunk_len == 0 {
                 break;
             }
+            cursor = keys.last().cloned();
             let mut batch = self.db.batch();
             for k in keys {
                 batch.remove(&self.logs, k);
@@ -601,21 +639,39 @@ impl StorageEngine {
 
     pub fn prune_oversized_logs(&self, max_disk_bytes: u64) -> Result<usize> {
         const PRUNE_CHUNK: usize = 4096;
-        if self.logs.disk_space() <= max_disk_bytes {
+        let current_disk = self.logs.disk_space();
+        if current_disk <= max_disk_bytes {
             return Ok(0);
         }
+        // `disk_space()` reflects compacted SSTable size and does not drop synchronously when
+        // tombstones are written, so remove a bounded byte budget and let compaction reclaim it.
+        let bytes_to_free = current_disk - max_disk_bytes;
+        let mut freed_bytes = 0_u64;
         let mut removed = 0_usize;
-        while self.logs.disk_space() > max_disk_bytes {
+        let mut cursor: Option<fjall::Slice> = None;
+        while freed_bytes < bytes_to_free {
             let mut keys = Vec::new();
-            for guard in self.logs.iter() {
-                keys.push(guard.key()?);
-                if keys.len() >= PRUNE_CHUNK {
+            let iter = match cursor.as_ref() {
+                Some(last) => self.logs.range::<&[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Unbounded,
+                )),
+                None => self.logs.iter(),
+            };
+            for guard in iter {
+                let (k, v) = guard.into_inner()?;
+                freed_bytes = freed_bytes.saturating_add(
+                    u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX),
+                );
+                keys.push(k);
+                if keys.len() >= PRUNE_CHUNK || freed_bytes >= bytes_to_free {
                     break;
                 }
             }
             if keys.is_empty() {
                 break;
             }
+            cursor = keys.last().cloned();
             let chunk_len = keys.len();
             let mut batch = self.db.batch();
             for k in keys {
@@ -664,9 +720,17 @@ impl StorageEngine {
     }
 
     pub fn clear_subscription_contents(&self) -> Result<()> {
+        let mut cursor: Option<fjall::Slice> = None;
         loop {
             let mut keys = Vec::new();
-            for guard in self.sub_contents.iter() {
+            let iter = match cursor.as_ref() {
+                Some(last) => self.sub_contents.range::<&[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Unbounded,
+                )),
+                None => self.sub_contents.iter(),
+            };
+            for guard in iter {
                 keys.push(guard.key()?);
                 if keys.len() >= BATCH_CHUNK_SIZE {
                     break;
@@ -675,6 +739,7 @@ impl StorageEngine {
             if keys.is_empty() {
                 break;
             }
+            cursor = keys.last().cloned();
             let chunk_len = keys.len();
             let mut batch = self.db.batch();
             for key in keys {
@@ -689,9 +754,17 @@ impl StorageEngine {
     }
 
     pub fn clear_dns_cache(&self) -> Result<()> {
+        let mut cursor: Option<fjall::Slice> = None;
         loop {
             let mut keys = Vec::new();
-            for guard in self.dns_cache.iter() {
+            let iter = match cursor.as_ref() {
+                Some(last) => self.dns_cache.range::<&[u8], _>((
+                    std::ops::Bound::Excluded(last.as_ref()),
+                    std::ops::Bound::Unbounded,
+                )),
+                None => self.dns_cache.iter(),
+            };
+            for guard in iter {
                 keys.push(guard.key()?);
                 if keys.len() >= BATCH_CHUNK_SIZE {
                     break;
@@ -700,6 +773,7 @@ impl StorageEngine {
             if keys.is_empty() {
                 break;
             }
+            cursor = keys.last().cloned();
             let chunk_len = keys.len();
             let mut batch = self.db.batch();
             for key in keys {
@@ -738,7 +812,7 @@ impl StorageEngine {
         for guard in self.dns_cache.iter() {
             let val = guard.value()?;
             if let Ok(entry) = serde_json::from_slice::<PersistedCacheEntry>(&val)
-                && entry.expires_at_unix_secs + stale_grace_secs > now_unix_secs
+                && entry.expires_at_unix_secs.saturating_add(stale_grace_secs) > now_unix_secs
             {
                 entries.push(entry);
             }

@@ -72,6 +72,7 @@ pub struct RouterState {
     pub events: Arc<ws::WsEventHub>,
     pub subscription_progress: Arc<subscriptions::SubscriptionProgressManager>,
     pub config_confirm: Arc<config_history_api::ConfigConfirmManager>,
+    pub shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl RouterState {
@@ -161,6 +162,16 @@ pub fn build_router_with_managers(
     updater: Arc<update_api::UpdateManager>,
     acme: Arc<acme_api::AcmeManager>,
 ) -> Router {
+    build_router_with_managers_and_shutdown(state, updater, acme, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub fn build_router_with_managers_and_shutdown(
+    state: AppState,
+    updater: Arc<update_api::UpdateManager>,
+    acme: Arc<acme_api::AcmeManager>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Router {
     let router_state = RouterState {
         app: state,
         http_client: subscriptions::build_subscription_http_client(false),
@@ -174,6 +185,7 @@ pub fn build_router_with_managers(
         events: Arc::new(ws::WsEventHub::default()),
         subscription_progress: Arc::new(subscriptions::SubscriptionProgressManager::new()),
         config_confirm: Arc::new(config_history_api::ConfigConfirmManager::default()),
+        shutdown_rx,
     };
 
     let protected_api = Router::new()
@@ -184,7 +196,9 @@ pub fn build_router_with_managers(
         .route("/api/ws", get(ws::ws_events))
         .route(
             "/api/backup",
-            get(backup_api::export_backup).post(backup_api::import_backup),
+            get(backup_api::export_backup)
+                .post(backup_api::import_backup)
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/api/config/history",
@@ -292,7 +306,8 @@ pub fn build_router_with_managers(
             post(diagnostics_api::trace_domain_resolution),
         )
         .route("/api/cf-cdn/status", get(controls::get_cf_cdn_status))
-        .route("/api/cf-cdn/test", post(controls::trigger_cf_cdn_test));
+        .route("/api/cf-cdn/test", post(controls::trigger_cf_cdn_test))
+        .route("/metrics", get(metrics::prometheus_metrics));
 
     #[cfg(all(feature = "prof-jemalloc", unix))]
     let protected_api = protected_api.route("/debug/pprof/heap", get(metrics::pprof_heap));
@@ -323,7 +338,6 @@ pub fn build_router_with_managers(
 
     Router::new()
         .route("/api/health", get(health))
-        .route("/metrics", get(metrics::prometheus_metrics))
         .route(
             "/.well-known/acme-challenge/{token}",
             get(acme_api::serve_http01_challenge),
@@ -346,14 +360,19 @@ pub fn build_router_with_managers(
 
 async fn security_headers_middleware(
     State(state): State<RouterState>,
+    is_tls: Option<Extension<auth::IsTls>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
     let cfg = state.app.config.load();
-    let is_https =
-        auth::is_https_request(&cfg.trusted_proxies, connect_info.as_ref(), req.headers());
+    let is_https = auth::is_https_request(
+        is_tls.is_some_and(|t| t.0.0),
+        &cfg.trusted_proxies,
+        connect_info.as_ref(),
+        req.headers(),
+    );
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(

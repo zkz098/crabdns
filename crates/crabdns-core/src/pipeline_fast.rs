@@ -524,15 +524,17 @@ impl DnsPipeline {
         q: &FastQuery,
         out: &mut Vec<u8>,
     ) {
-        let category = classify_response_category(out);
         let mut force_tc = false;
-        match self.rrl.check(client_ip, clean_domain, category) {
-            RrlDecision::Drop => {
-                out.clear();
-                return;
+        if self.rrl.is_enabled() {
+            let category = classify_response_category(out);
+            match self.rrl.check(client_ip, clean_domain, category) {
+                RrlDecision::Drop => {
+                    out.clear();
+                    return;
+                }
+                RrlDecision::Slip => force_tc = true,
+                RrlDecision::Allow => {}
             }
-            RrlDecision::Slip => force_tc = true,
-            RrlDecision::Allow => {}
         }
         let server_cap = self.max_udp_payload_size.load(Ordering::Relaxed).max(512);
         let client_max = if q.has_edns {

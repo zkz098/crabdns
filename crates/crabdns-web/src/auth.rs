@@ -337,11 +337,25 @@ pub async fn require_auth(State(state): State<RouterState>, req: Request, next: 
         .into_response()
 }
 
-fn has_bearer_auth(headers: &HeaderMap) -> bool {
-    headers
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IsTls(pub bool);
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let auth_val = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.trim().len() > 7 && s.trim()[..7].eq_ignore_ascii_case("bearer "))
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed_hdr = auth_val.trim();
+    if trimmed_hdr.len() > 7 && trimmed_hdr[..7].eq_ignore_ascii_case("bearer ") {
+        let token = trimmed_hdr[7..].trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn has_bearer_auth(headers: &HeaderMap) -> bool {
+    extract_bearer_token(headers).is_some()
 }
 
 fn extract_authority_from_url(raw: &str) -> Option<&str> {
@@ -351,7 +365,20 @@ fn extract_authority_from_url(raw: &str) -> Option<&str> {
     Some(rest.split(['/', '?', '#']).next().unwrap_or(""))
 }
 
-fn is_csrf_origin_valid(headers: &HeaderMap) -> bool {
+pub(crate) fn is_ws_origin_allowed(_auth_enabled: bool, headers: &HeaderMap) -> bool {
+    if has_bearer_auth(headers) {
+        return true;
+    }
+    let has_origin_hint = headers.contains_key(header::ORIGIN)
+        || headers.contains_key(header::REFERER)
+        || headers.contains_key("sec-fetch-site");
+    if has_origin_hint {
+        return is_csrf_origin_valid(headers);
+    }
+    true
+}
+
+pub(crate) fn is_csrf_origin_valid(headers: &HeaderMap) -> bool {
     if let Some(sec_fetch) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         let val = sec_fetch.trim();
         if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
@@ -436,18 +463,12 @@ fn login_client_ip(
 }
 
 pub(crate) fn is_https_request(
+    is_tls: bool,
     trusted_proxies: &[String],
     connect_info: Option<&Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
 ) -> bool {
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && origin.starts_with("https://")
-    {
-        return true;
-    }
-    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok())
-        && referer.starts_with("https://")
-    {
+    if is_tls {
         return true;
     }
     if !trusted_proxies.is_empty()
@@ -466,6 +487,7 @@ pub(crate) fn is_https_request(
 
 pub async fn login(
     State(state): State<RouterState>,
+    is_tls: Option<Extension<IsTls>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(payload): Json<LoginPayload>,
@@ -479,7 +501,12 @@ pub async fn login(
             .into_response();
     }
 
-    let secure_cookie = is_https_request(&cfg.trusted_proxies, connect_info.as_ref(), &headers);
+    let secure_cookie = is_https_request(
+        is_tls.is_some_and(|t| t.0.0),
+        &cfg.trusted_proxies,
+        connect_info.as_ref(),
+        &headers,
+    );
     let client_ip = login_client_ip(&cfg.trusted_proxies, connect_info, &headers);
     if let Some(retry_after) = state.login_limiter.check_locked(client_ip) {
         return (
@@ -583,6 +610,7 @@ pub(crate) fn session_cookie_header(token: &str, secure_cookie: bool) -> String 
 
 pub async fn logout(
     State(state): State<RouterState>,
+    is_tls: Option<Extension<IsTls>>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
@@ -590,7 +618,12 @@ pub async fn logout(
         state.sessions.revoke(&token);
     }
     let cfg = state.app.config.load();
-    let secure_attr = if is_https_request(&cfg.trusted_proxies, connect_info.as_ref(), &headers) {
+    let secure_attr = if is_https_request(
+        is_tls.is_some_and(|t| t.0.0),
+        &cfg.trusted_proxies,
+        connect_info.as_ref(),
+        &headers,
+    ) {
         "; Secure"
     } else {
         ""
@@ -685,15 +718,8 @@ pub async fn update_auth(
 }
 
 pub(crate) fn extract_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth_val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(bearer) = auth_val.strip_prefix("Bearer ")
-    {
-        let trimmed = bearer.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Some(token) = extract_bearer_token(headers) {
+        return Some(token);
     }
 
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {

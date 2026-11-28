@@ -138,8 +138,8 @@ pub(crate) async fn run_udp_server(
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -203,8 +203,8 @@ pub(crate) async fn run_tcp_server(
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
             }
@@ -268,31 +268,36 @@ where
 
     let reader_fut = async {
         let mut len_buf = [0_u8; 2];
+        let mut len_read = 0_usize;
         let mut inflight = JoinSet::new();
         let inflight_sem = Arc::new(Semaphore::new(MAX_TCP_PIPELINE_INFLIGHT));
         let conn_deadline = tokio::time::Instant::now() + MAX_TCP_CONN_LIFETIME;
 
         loop {
-            let read_res = tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+            while len_read < 2 {
+                let read_res = tokio::select! {
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                _ = write_err_rx.changed() => {
-                    if *write_err_rx.borrow() {
-                        break;
+                    res = write_err_rx.changed() => {
+                        if res.is_err() || *write_err_rx.borrow() {
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
+                    () = tokio::time::sleep_until(conn_deadline) => return,
+                    Some(_) = inflight.join_next(), if !inflight.is_empty() => continue,
+                    res = tokio::time::timeout(idle_timeout, reader.read(&mut len_buf[len_read..])) => res,
+                };
+                match read_res {
+                    Ok(Ok(0) | Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => len_read += n,
                 }
-                () = tokio::time::sleep_until(conn_deadline) => break,
-                Some(_) = inflight.join_next(), if !inflight.is_empty() => continue,
-                res = tokio::time::timeout(idle_timeout, reader.read_exact(&mut len_buf)) => res,
-            };
-            let Ok(Ok(_)) = read_res else {
-                break;
-            };
+            }
+            len_read = 0;
             let len = usize::from(u16::from_be_bytes(len_buf));
             if len == 0 || len > 65_535 {
                 break;
