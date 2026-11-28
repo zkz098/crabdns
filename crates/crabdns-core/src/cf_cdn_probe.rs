@@ -255,7 +255,7 @@ where
         on_throughput_progress(idx + 1, throughput_total, Some(ip.to_string()));
     }
 
-    // Prefer the highest throughput node; if all throughput tests failed, fall back to lowest latency.
+    // Prefer the highest throughput node; never pick a node whose HTTPS probe failed.
     nodes.sort_by(|a, b| match (a.throughput_mbps, b.throughput_mbps) {
         (Some(ta), Some(tb)) => tb.total_cmp(&ta),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -263,7 +263,7 @@ where
         (None, None) => a.latency_ms.total_cmp(&b.latency_ms),
     });
 
-    let best = nodes.first().cloned();
+    let best = nodes.iter().find(|n| n.throughput_mbps.is_some()).cloned();
     (best, nodes)
 }
 

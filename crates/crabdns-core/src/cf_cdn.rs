@@ -582,6 +582,14 @@ fn rewrite_svcb_hints(
     changed
 }
 
+const BUILTIN_EXCLUDED_DOMAINS: &[&str] = &[
+    "letsencrypt.org",
+    "zerossl.com",
+    "buypass.com",
+    "pki.goog",
+    "api.cloudflare.com",
+];
+
 fn normalize_excluded_domains(domains: &[String]) -> Vec<String> {
     domains
         .iter()
@@ -591,16 +599,15 @@ fn normalize_excluded_domains(domains: &[String]) -> Vec<String> {
 }
 
 fn is_domain_excluded(domain: &str, excluded: &[String]) -> bool {
-    if excluded.is_empty() {
-        return false;
-    }
     let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    excluded.iter().any(|rule| {
-        clean == *rule
+    let matches_rule = |rule: &str| {
+        clean == rule
             || (clean.len() > rule.len()
                 && clean.ends_with(rule)
                 && clean.as_bytes()[clean.len() - rule.len() - 1] == b'.')
-    })
+    };
+    BUILTIN_EXCLUDED_DOMAINS.iter().copied().any(matches_rule)
+        || excluded.iter().any(|rule| matches_rule(rule))
 }
 
 #[cfg(test)]

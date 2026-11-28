@@ -1,5 +1,8 @@
+use std::error::Error as StdError;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,12 +11,13 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use crabdns_core::{AcmeChallengeType, Config, DnsPipeline};
 use dashmap::DashMap;
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesBody, BytesResponse,
+    ChallengeType, HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use rcgen::{CertificateParams, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -262,8 +266,11 @@ impl AcmeManager {
 
         let key_pair =
             KeyPair::generate().map_err(|e| format!("keypair generation failed: {e}"))?;
-        let csr = CertificateParams::new(domains.to_vec())
-            .map_err(|e| format!("certificate params failed: {e}"))?
+        let mut params = CertificateParams::new(domains.to_vec())
+            .map_err(|e| format!("certificate params failed: {e}"))?;
+        // Clear rcgen's default "rcgen self signed cert" CN, which ACME CAs reject.
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let csr = params
             .serialize_request(&key_pair)
             .map_err(|e| format!("CSR generation failed: {e}"))?;
 
@@ -388,6 +395,105 @@ impl Drop for AcmeBusyGuard<'_> {
     }
 }
 
+struct StaticBytesBody(Option<Bytes>);
+
+impl BytesBody for StaticBytesBody {
+    fn into_bytes<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Bytes, Box<dyn StdError + Send + Sync + 'static>>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let data = self.0.take().unwrap_or_default();
+        Box::pin(async move { Ok(data) })
+    }
+}
+
+struct ReqwestAcmeHttp {
+    client: reqwest::Client,
+}
+
+impl ReqwestAcmeHttp {
+    fn new() -> Result<Self, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure ACME TLS versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_config)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("failed to build ACME HTTP client: {e}"))?;
+        Ok(Self { client })
+    }
+}
+
+impl HttpClient for ReqwestAcmeHttp {
+    fn request(
+        &self,
+        req: http::Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let body_bytes =
+                axum::body::to_bytes(axum::body::Body::new(body), 10 * 1024 * 1024)
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let url = parts.uri.to_string();
+            let mut builder = client.request(parts.method, &url);
+            for (name, value) in &parts.headers {
+                builder = builder.header(name, value);
+            }
+            if !body_bytes.is_empty() {
+                builder = builder.body(body_bytes);
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let mut http_resp = http::Response::new(());
+            *http_resp.status_mut() = status;
+            *http_resp.headers_mut() = headers;
+            let (resp_parts, ()) = http_resp.into_parts();
+            Ok(BytesResponse {
+                parts: resp_parts,
+                body: Box::new(StaticBytesBody(Some(bytes))),
+            })
+        })
+    }
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut msg = err.to_string();
+    let mut current = err.source();
+    while let Some(src) = current {
+        msg.push_str(": ");
+        msg.push_str(&src.to_string());
+        current = src.source();
+    }
+    msg
+}
+
 async fn load_or_create_account(
     account_path: &Path,
     directory_url: &str,
@@ -402,11 +508,11 @@ async fn load_or_create_account(
             .await
             .map_err(|e| format!("failed to read ACME account: {e}"))?;
         if let Ok(creds) = serde_json::from_str::<AccountCredentials>(&raw) {
-            return Account::builder()
-                .map_err(|e| format!("ACME account builder failed: {e}"))?
+            let http = Box::new(ReqwestAcmeHttp::new()?);
+            return Account::builder_with_http(http)
                 .from_credentials(creds)
                 .await
-                .map_err(|e| format!("ACME from_credentials failed: {e}"));
+                .map_err(|e| format!("ACME from_credentials failed: {}", format_error_chain(&e)));
         }
     }
 
@@ -415,8 +521,8 @@ async fn load_or_create_account(
         .filter(|s| !s.is_empty())
         .map(|s| format!("mailto:{s}"));
     let contacts: Vec<&str> = contact_str.iter().map(String::as_str).collect();
-    let (account, creds) = Account::builder()
-        .map_err(|e| format!("ACME account builder failed: {e}"))?
+    let http = Box::new(ReqwestAcmeHttp::new()?);
+    let (account, creds) = Account::builder_with_http(http)
         .create(
             &NewAccount {
                 contact: &contacts,
@@ -427,7 +533,7 @@ async fn load_or_create_account(
             None,
         )
         .await
-        .map_err(|e| format!("ACME account creation failed: {e}"))?;
+        .map_err(|e| format!("ACME account creation failed: {}", format_error_chain(&e)))?;
 
     let json = serde_json::to_vec_pretty(&creds)
         .map_err(|e| format!("failed to serialize ACME account: {e}"))?;
