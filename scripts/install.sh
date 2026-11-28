@@ -16,6 +16,7 @@ OPENWRT_DNSMASQ="none"
 SYSTEMD_RESOLVED="none"
 PROFILE="default"
 TAKEOVER=0
+DNS_LISTEN_EXPLICIT=0
 UNINSTALL=0
 PURGE=0
 
@@ -33,7 +34,7 @@ Options:
   --install-path <path>      Target binary path (default: /usr/bin/crabdns)
   --config <path>            Config file path (default: /etc/crabdns/config.toml)
   --data-dir <path>          Data directory (default: /etc/crabdns/data on OpenWrt, /var/lib/crabdns on Linux)
-  --dns-listen <addr>        DNS listen address (default: 0.0.0.0:5354, or 0.0.0.0:53 with takeover)
+  --dns-listen <addr>        DNS listen address (default: 0.0.0.0:5354, or [::]:53 / 0.0.0.0:53 with takeover)
   --web-listen <addr>        Web UI listen address (default: 0.0.0.0:3000)
   --profile <mode>           Initial config preset: default | home | smb (default: default)
   --takeover                 Take over port 53 automatically (OpenWrt dnsmasq or Linux systemd-resolved)
@@ -142,6 +143,7 @@ while [ $# -gt 0 ]; do
         --dns-listen)
             [ $# -ge 2 ] || err "--dns-listen requires an argument"
             DNS_LISTEN="$2"
+            DNS_LISTEN_EXPLICIT=1
             shift 2
             ;;
         --web-listen)
@@ -196,18 +198,26 @@ if [ -z "$DATA_DIR" ]; then
     fi
 fi
 
+default_takeover_dns_listen() {
+    if [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || printf '0')" = "0" ]; then
+        printf '[::]:53\n'
+    else
+        printf '0.0.0.0:53\n'
+    fi
+}
+
 if [ "$TAKEOVER" -eq 1 ]; then
     if is_openwrt; then
         [ "$OPENWRT_DNSMASQ" = "none" ] && OPENWRT_DNSMASQ="takeover"
     else
         [ "$SYSTEMD_RESOLVED" = "none" ] && SYSTEMD_RESOLVED="takeover"
     fi
-    [ -z "$DNS_LISTEN" ] && DNS_LISTEN="0.0.0.0:53"
+    [ -z "$DNS_LISTEN" ] && DNS_LISTEN="$(default_takeover_dns_listen)"
 fi
 
 if [ -z "$DNS_LISTEN" ]; then
     if [ "$OPENWRT_DNSMASQ" = "takeover" ] || [ "$SYSTEMD_RESOLVED" = "takeover" ]; then
-        DNS_LISTEN="0.0.0.0:53"
+        DNS_LISTEN="$(default_takeover_dns_listen)"
     else
         DNS_LISTEN="0.0.0.0:5354"
     fi
@@ -346,6 +356,15 @@ EOF
     log "Created config at $CONFIG_FILE (profile: $PROFILE)"
 else
     log "Preserving existing config at $CONFIG_FILE"
+    if [ "$DNS_LISTEN_EXPLICIT" -eq 1 ] || [ "$TAKEOVER" -eq 1 ] || [ "$OPENWRT_DNSMASQ" = "takeover" ] || [ "$SYSTEMD_RESOLVED" = "takeover" ]; then
+        if grep -qE '^[[:space:]]*listen_dns[[:space:]]*=' "$CONFIG_FILE"; then
+            sed -i "s|^[[:space:]]*listen_dns[[:space:]]*=.*|listen_dns = \"${DNS_LISTEN}\"|" "$CONFIG_FILE"
+        else
+            printf 'listen_dns = "%s"\n%s\n' "$DNS_LISTEN" "$(cat "$CONFIG_FILE")" >"${CONFIG_FILE}.tmp"
+            mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+        fi
+        log "Updated listen_dns = \"${DNS_LISTEN}\" in $CONFIG_FILE"
+    fi
 fi
 
 configure_systemd_resolved() {
@@ -411,6 +430,12 @@ configure_openwrt_dnsmasq() {
             ;;
         takeover)
             uci set dhcp.@dnsmasq[0].port='0'
+            lan_ip="$(uci -q get network.lan.ipaddr 2>/dev/null | awk '{print $1}' | cut -d/ -f1 || true)"
+            existing_opts="$(uci -q get dhcp.lan.dhcp_option 2>/dev/null || true)"
+            if [ -n "$lan_ip" ] && ! printf '%s\n' "$existing_opts" | grep -qE '(^|[[:space:]])6,'; then
+                uci add_list "dhcp.lan.dhcp_option=6,${lan_ip}"
+                log "Added DHCP Option 6 (${lan_ip}) on lan interface for takeover mode"
+            fi
             uci commit dhcp
             /etc/init.d/dnsmasq restart
             log "Disabled dnsmasq DNS (port=0); CrabDNS will handle port 53 directly"
