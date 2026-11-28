@@ -19,6 +19,7 @@ TAKEOVER=0
 DNS_LISTEN_EXPLICIT=0
 UNINSTALL=0
 PURGE=0
+SELF_UPDATE=0
 
 usage() {
     cat <<'EOF'
@@ -42,6 +43,7 @@ Options:
   --openwrt-dnsmasq <mode>   OpenWrt dnsmasq integration: none | upstream | takeover (default: none)
   --uninstall                Stop, disable, and remove CrabDNS binary and service
   --purge                    Also remove config and data directory when uninstalling
+  --self-update              Update this install.sh script itself from the repository
   -h, --help                 Show this help message
 EOF
 }
@@ -178,6 +180,10 @@ while [ $# -gt 0 ]; do
             PURGE=1
             shift
             ;;
+        --self-update)
+            SELF_UPDATE=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -260,6 +266,58 @@ uninstall_crabdns() {
         log "Uninstalled CrabDNS binary and service (preserved $CONFIG_DIR and $DATA_DIR)."
     fi
 }
+
+self_update_script() {
+    case "$0" in
+        sh|ash|bash|dash|-*|"")
+            err "--self-update requires running install.sh from a local file (e.g. ./install.sh --self-update)"
+            ;;
+    esac
+    [ -f "$0" ] || err "Cannot locate local script file ($0) for --self-update"
+    target_script="$0"
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$0" 2>/dev/null || true)"
+        [ -n "$resolved" ] && [ -f "$resolved" ] && target_script="$resolved"
+    fi
+
+    ref="$VERSION"
+    if [ "$ref" = "latest" ]; then
+        ref="main"
+    else
+        case "$ref" in
+            v*) ;;
+            *) ref="v${ref}" ;;
+        esac
+    fi
+    script_url="${MIRROR}https://raw.githubusercontent.com/${REPO}/${ref}/scripts/install.sh"
+    tmp_dir="$(mktemp -d)"
+    tmp_script="${tmp_dir}/install.sh"
+    trap 'rm -rf "$tmp_dir"' EXIT INT TERM
+
+    log "Downloading install.sh from ${script_url}..."
+    http_get "$script_url" "$tmp_script"
+    [ -s "$tmp_script" ] || err "Downloaded install.sh is empty"
+    first_line="$(head -n 1 "$tmp_script" || true)"
+    case "$first_line" in
+        '#!'*) ;;
+        *) err "Downloaded file does not look like a shell script" ;;
+    esac
+    sh -n "$tmp_script" || err "Downloaded install.sh failed syntax check"
+
+    if command -v cmp >/dev/null 2>&1 && cmp -s "$tmp_script" "$target_script"; then
+        log "install.sh is already up to date ($target_script)."
+        return 0
+    fi
+
+    chmod 0755 "$tmp_script"
+    mv "$tmp_script" "$target_script"
+    log "Updated install.sh at $target_script"
+}
+
+if [ "$SELF_UPDATE" -eq 1 ]; then
+    self_update_script
+    exit 0
+fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
     uninstall_crabdns
