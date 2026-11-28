@@ -99,6 +99,10 @@ pub struct ConfigResponse {
     pub acme_challenge_type: AcmeChallengeType,
     pub acme_http_listen: Option<String>,
     pub acme_renew_before_days: u32,
+    pub acme_cf_api_token: Option<String>,
+    pub acme_cf_zone_id: Option<String>,
+    pub acme_dnspod_secret_id: Option<String>,
+    pub acme_dnspod_secret_key: Option<String>,
     pub cf_cdn: CfCdnConfig,
     pub storage_profile: StorageProfile,
     #[ts(type = "number")]
@@ -262,6 +266,14 @@ pub struct ConfigUpdatePayload {
     pub acme_http_listen: Option<String>,
     #[serde(default)]
     pub acme_renew_before_days: Option<u32>,
+    #[serde(default)]
+    pub acme_cf_api_token: Option<String>,
+    #[serde(default)]
+    pub acme_cf_zone_id: Option<String>,
+    #[serde(default)]
+    pub acme_dnspod_secret_id: Option<String>,
+    #[serde(default)]
+    pub acme_dnspod_secret_key: Option<String>,
     #[serde(default)]
     pub cf_cdn: Option<CfCdnConfig>,
     #[serde(default)]

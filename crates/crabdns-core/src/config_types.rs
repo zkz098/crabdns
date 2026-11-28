@@ -28,6 +28,8 @@ pub enum AcmeChallengeType {
     #[default]
     Http01,
     Dns01Local,
+    Dns01Cloudflare,
+    Dns01Dnspod,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]

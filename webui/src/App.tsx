@@ -233,6 +233,10 @@ export default function App() {
   const [acmeChallengeType, setAcmeChallengeType] = createSignal<AcmeChallengeType>("http01");
   const [acmeHttpListen, setAcmeHttpListen] = createSignal("");
   const [acmeRenewBeforeDays, setAcmeRenewBeforeDays] = createSignal(30);
+  const [acmeCfApiToken, setAcmeCfApiToken] = createSignal("");
+  const [acmeCfZoneId, setAcmeCfZoneId] = createSignal("");
+  const [acmeDnspodSecretId, setAcmeDnspodSecretId] = createSignal("");
+  const [acmeDnspodSecretKey, setAcmeDnspodSecretKey] = createSignal("");
   const [acmeStatus, setAcmeStatus] = createSignal<AcmeStatusResponse | null>(null);
   const [issuingAcme, setIssuingAcme] = createSignal(false);
   const [acmeMessage, setAcmeMessage] = createSignal("");
@@ -935,6 +939,10 @@ export default function App() {
     setAcmeChallengeType(data.acme_challenge_type ?? "http01");
     setAcmeHttpListen(data.acme_http_listen ?? "");
     setAcmeRenewBeforeDays(data.acme_renew_before_days ?? 30);
+    setAcmeCfApiToken(data.acme_cf_api_token ?? "");
+    setAcmeCfZoneId(data.acme_cf_zone_id ?? "");
+    setAcmeDnspodSecretId(data.acme_dnspod_secret_id ?? "");
+    setAcmeDnspodSecretKey(data.acme_dnspod_secret_key ?? "");
     setRdnsEnabled(data.rdns_enabled);
     setSafesearch(
       data.safesearch ?? {
@@ -1627,6 +1635,10 @@ export default function App() {
       acme_challenge_type: acmeChallengeType(),
       acme_http_listen: acmeHttpListen().trim(),
       acme_renew_before_days: acmeRenewBeforeDays(),
+      acme_cf_api_token: acmeCfApiToken().trim(),
+      acme_cf_zone_id: acmeCfZoneId().trim(),
+      acme_dnspod_secret_id: acmeDnspodSecretId().trim(),
+      acme_dnspod_secret_key: acmeDnspodSecretKey().trim(),
     };
 
     try {
@@ -2126,6 +2138,14 @@ export default function App() {
                   onAcmeHttpListenChange={setAcmeHttpListen}
                   acmeRenewBeforeDays={acmeRenewBeforeDays()}
                   onAcmeRenewBeforeDaysChange={setAcmeRenewBeforeDays}
+                  acmeCfApiToken={acmeCfApiToken()}
+                  onAcmeCfApiTokenChange={setAcmeCfApiToken}
+                  acmeCfZoneId={acmeCfZoneId()}
+                  onAcmeCfZoneIdChange={setAcmeCfZoneId}
+                  acmeDnspodSecretId={acmeDnspodSecretId()}
+                  onAcmeDnspodSecretIdChange={setAcmeDnspodSecretId}
+                  acmeDnspodSecretKey={acmeDnspodSecretKey()}
+                  onAcmeDnspodSecretKeyChange={setAcmeDnspodSecretKey}
                   acmeStatus={acmeStatus()}
                   issuingAcme={issuingAcme()}
                   acmeMessage={acmeMessage()}

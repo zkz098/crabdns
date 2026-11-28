@@ -22,6 +22,7 @@ use tower_http::cors::{Any, CorsLayer};
 use ts_rs::TS;
 
 pub mod acme_api;
+pub mod acme_dns;
 pub mod auth;
 pub mod backup_api;
 pub mod clients_api;

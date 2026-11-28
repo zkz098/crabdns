@@ -226,6 +226,14 @@ export interface SettingsViewProps {
   onAcmeHttpListenChange: (val: string) => void;
   acmeRenewBeforeDays: number;
   onAcmeRenewBeforeDaysChange: (val: number) => void;
+  acmeCfApiToken: string;
+  onAcmeCfApiTokenChange: (val: string) => void;
+  acmeCfZoneId: string;
+  onAcmeCfZoneIdChange: (val: string) => void;
+  acmeDnspodSecretId: string;
+  onAcmeDnspodSecretIdChange: (val: string) => void;
+  acmeDnspodSecretKey: string;
+  onAcmeDnspodSecretKeyChange: (val: string) => void;
   acmeStatus: AcmeStatusResponse | null;
   issuingAcme: boolean;
   acmeMessage: string;

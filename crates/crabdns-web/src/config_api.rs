@@ -270,6 +270,10 @@ pub async fn update_config(
         challenge_type: payload.acme_challenge_type,
         http_listen: payload.acme_http_listen,
         renew_before_days: payload.acme_renew_before_days,
+        cf_api_token: payload.acme_cf_api_token,
+        cf_zone_id: payload.acme_cf_zone_id,
+        dnspod_secret_id: payload.acme_dnspod_secret_id,
+        dnspod_secret_key: payload.acme_dnspod_secret_key,
     };
     let rrl_enabled = payload.rrl_enabled.unwrap_or(current.rrl_enabled);
     let rrl_responses_per_second = payload

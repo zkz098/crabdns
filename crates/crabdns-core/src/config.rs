@@ -205,6 +205,14 @@ pub struct RuntimeConfig {
     #[serde(default = "default_acme_renew_before_days")]
     pub acme_renew_before_days: u32,
     #[serde(default)]
+    pub acme_cf_api_token: Option<String>,
+    #[serde(default)]
+    pub acme_cf_zone_id: Option<String>,
+    #[serde(default)]
+    pub acme_dnspod_secret_id: Option<String>,
+    #[serde(default)]
+    pub acme_dnspod_secret_key: Option<String>,
+    #[serde(default)]
     pub cf_cdn: CfCdnConfig,
     #[serde(default)]
     pub storage_profile: StorageProfile,
@@ -459,6 +467,10 @@ impl Default for RuntimeConfig {
             acme_challenge_type: AcmeChallengeType::default(),
             acme_http_listen: None,
             acme_renew_before_days: default_acme_renew_before_days(),
+            acme_cf_api_token: None,
+            acme_cf_zone_id: None,
+            acme_dnspod_secret_id: None,
+            acme_dnspod_secret_key: None,
             cf_cdn: CfCdnConfig::default(),
             storage_profile: StorageProfile::default(),
             disk_min_free_mb: default_disk_min_free_mb(),

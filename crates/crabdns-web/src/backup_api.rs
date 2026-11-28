@@ -481,6 +481,22 @@ fn apply_acme_and_storage_flags(next: &mut Config, current: &Config, payload: Co
     if let Some(days) = payload.acme_renew_before_days {
         next.acme_renew_before_days = days.clamp(1, 60);
     }
+    next.acme_cf_api_token = merge_opt_string(
+        payload.acme_cf_api_token,
+        current.acme_cf_api_token.as_deref(),
+    );
+    next.acme_cf_zone_id = merge_opt_string(
+        payload.acme_cf_zone_id,
+        current.acme_cf_zone_id.as_deref(),
+    );
+    next.acme_dnspod_secret_id = merge_opt_string(
+        payload.acme_dnspod_secret_id,
+        current.acme_dnspod_secret_id.as_deref(),
+    );
+    next.acme_dnspod_secret_key = merge_opt_string(
+        payload.acme_dnspod_secret_key,
+        current.acme_dnspod_secret_key.as_deref(),
+    );
     if let Some(profile) = payload.storage_profile {
         next.storage_profile = profile;
     }

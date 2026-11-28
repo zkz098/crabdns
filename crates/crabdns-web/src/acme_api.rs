@@ -23,6 +23,10 @@ use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::FromDer;
 
 use crate::RouterState;
+use crate::acme_dns::{
+    CloudflareDns01, Dns01Provider, Dns01RecordHandle, DnspodDns01, clean_challenge_fqdn,
+    wait_for_txt_propagation,
+};
 use crate::tls_api::TlsReloader;
 
 #[derive(Debug, Clone, Default)]
@@ -230,13 +234,28 @@ impl AcmeManager {
             .await
             .map_err(|e| format!("ACME new_order failed: {e}"))?;
 
-        self.complete_authorizations(&mut order, cfg.acme_challenge_type, pipeline)
-            .await?;
+        let dns_provider = build_dns_provider(cfg)?;
+        let mut created_records = Vec::new();
+        let auth_res = self
+            .complete_authorizations(
+                &mut order,
+                cfg.acme_challenge_type,
+                pipeline,
+                dns_provider.as_ref(),
+                &mut created_records,
+            )
+            .await;
+        if let Err(err) = auth_res {
+            cleanup_dns_records(dns_provider.as_ref(), &created_records).await;
+            return Err(err);
+        }
 
-        let status = order
+        let status_res = order
             .poll_ready(&RetryPolicy::default())
             .await
-            .map_err(|e| format!("ACME poll_ready failed: {e}"))?;
+            .map_err(|e| format!("ACME poll_ready failed: {e}"));
+        cleanup_dns_records(dns_provider.as_ref(), &created_records).await;
+        let status = status_res?;
         if status != OrderStatus::Ready && status != OrderStatus::Valid {
             return Err(format!("ACME order did not become ready: {status:?}"));
         }
@@ -274,6 +293,8 @@ impl AcmeManager {
         order: &mut instant_acme::Order,
         challenge_type: AcmeChallengeType,
         pipeline: &DnsPipeline,
+        dns_provider: Option<&Dns01Provider>,
+        created_records: &mut Vec<Dns01RecordHandle>,
     ) -> Result<(), String> {
         let mut authzs = order.authorizations();
         while let Some(res) = authzs.next().await {
@@ -285,7 +306,9 @@ impl AcmeManager {
 
             let target_type = match challenge_type {
                 AcmeChallengeType::Http01 => ChallengeType::Http01,
-                AcmeChallengeType::Dns01Local => ChallengeType::Dns01,
+                AcmeChallengeType::Dns01Local
+                | AcmeChallengeType::Dns01Cloudflare
+                | AcmeChallengeType::Dns01Dnspod => ChallengeType::Dns01,
             };
             let mut challenge = authz.challenge(target_type.clone()).ok_or_else(|| {
                 format!("ACME server did not offer {target_type:?} for {ident_name}")
@@ -298,8 +321,17 @@ impl AcmeManager {
                 }
                 AcmeChallengeType::Dns01Local => {
                     let dns_val = challenge.key_authorization().dns_value();
-                    let fqdn = format!("_acme-challenge.{ident_name}");
+                    let fqdn = clean_challenge_fqdn(&ident_name);
                     pipeline.set_acme_dns_challenge(&fqdn, dns_val);
+                }
+                AcmeChallengeType::Dns01Cloudflare | AcmeChallengeType::Dns01Dnspod => {
+                    let provider = dns_provider
+                        .ok_or_else(|| "missing external DNS-01 provider".to_string())?;
+                    let dns_val = challenge.key_authorization().dns_value();
+                    let fqdn = clean_challenge_fqdn(&ident_name);
+                    let handle = provider.create_txt(&fqdn, &dns_val).await?;
+                    created_records.push(handle);
+                    wait_for_txt_propagation(&fqdn, &dns_val, Duration::from_secs(45)).await;
                 }
             }
 
@@ -312,6 +344,34 @@ impl AcmeManager {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Ok(())
+    }
+}
+
+fn build_dns_provider(cfg: &Config) -> Result<Option<Dns01Provider>, String> {
+    match cfg.acme_challenge_type {
+        AcmeChallengeType::Http01 | AcmeChallengeType::Dns01Local => Ok(None),
+        AcmeChallengeType::Dns01Cloudflare => {
+            let token = cfg.acme_cf_api_token.as_deref().unwrap_or_default();
+            let cf = CloudflareDns01::new(token, cfg.acme_cf_zone_id.clone())?;
+            Ok(Some(Dns01Provider::Cloudflare(cf)))
+        }
+        AcmeChallengeType::Dns01Dnspod => {
+            let id = cfg.acme_dnspod_secret_id.as_deref().unwrap_or_default();
+            let key = cfg.acme_dnspod_secret_key.as_deref().unwrap_or_default();
+            let dp = DnspodDns01::new(id, key)?;
+            Ok(Some(Dns01Provider::Dnspod(dp)))
+        }
+    }
+}
+
+async fn cleanup_dns_records(provider: Option<&Dns01Provider>, handles: &[Dns01RecordHandle]) {
+    let Some(provider) = provider else {
+        return;
+    };
+    for handle in handles {
+        if let Err(err) = provider.delete_txt(handle).await {
+            tracing::warn!(error = %err, "failed to clean up ACME DNS-01 TXT record");
+        }
     }
 }
 
@@ -470,6 +530,10 @@ pub(crate) struct AcmeConfigUpdates {
     pub challenge_type: Option<AcmeChallengeType>,
     pub http_listen: Option<String>,
     pub renew_before_days: Option<u32>,
+    pub cf_api_token: Option<String>,
+    pub cf_zone_id: Option<String>,
+    pub dnspod_secret_id: Option<String>,
+    pub dnspod_secret_key: Option<String>,
 }
 
 pub(crate) fn apply_acme_updates(
@@ -520,5 +584,26 @@ pub(crate) fn apply_acme_updates(
     if let Some(days) = updates.renew_before_days {
         next.acme_renew_before_days = days.clamp(1, 89);
     }
+    if let Some(token) = updates.cf_api_token {
+        next.acme_cf_api_token = normalize_optional_secret(&token);
+    }
+    if let Some(zone_id) = updates.cf_zone_id {
+        next.acme_cf_zone_id = normalize_optional_secret(&zone_id);
+    }
+    if let Some(secret_id) = updates.dnspod_secret_id {
+        next.acme_dnspod_secret_id = normalize_optional_secret(&secret_id);
+    }
+    if let Some(secret_key) = updates.dnspod_secret_key {
+        next.acme_dnspod_secret_key = normalize_optional_secret(&secret_key);
+    }
     Ok(())
+}
+
+fn normalize_optional_secret(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }

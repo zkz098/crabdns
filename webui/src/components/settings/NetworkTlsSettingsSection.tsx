@@ -16,6 +16,8 @@ import type { SettingsViewProps } from "./types";
 const ACME_CHALLENGE_OPTIONS: SelectOption<AcmeChallengeType>[] = [
   { value: "http01", label: () => t("settingsAcmeChallengeHttp01") },
   { value: "dns01_local", label: () => t("settingsAcmeChallengeDns01") },
+  { value: "dns01_cloudflare", label: () => t("settingsAcmeChallengeCloudflare") },
+  { value: "dns01_dnspod", label: () => t("settingsAcmeChallengeDnspod") },
 ];
 
 export function NetworkTlsSettingsSection(props: SettingsViewProps) {
@@ -295,6 +297,61 @@ export function NetworkTlsSettingsSection(props: SettingsViewProps) {
                 />
               </div>
             </div>
+            <Show when={props.acmeChallengeType === "dns01_cloudflare"}>
+              <div>
+                <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1">
+                  {t("settingsAcmeCfTokenLabel")}
+                </label>
+                <input
+                  type="password"
+                  autocomplete="off"
+                  placeholder="cf_..."
+                  value={props.acmeCfApiToken}
+                  onInput={(e) => props.onAcmeCfApiTokenChange(e.currentTarget.value)}
+                  class="w-full h-9 bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] rounded-lg px-3 font-mono text-xs text-[#171717] dark:text-[#ededed] outline-none"
+                />
+              </div>
+              <div>
+                <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1">
+                  {t("settingsAcmeCfZoneIdLabel")}
+                </label>
+                <input
+                  type="text"
+                  placeholder="optional"
+                  value={props.acmeCfZoneId}
+                  onInput={(e) => props.onAcmeCfZoneIdChange(e.currentTarget.value)}
+                  class="w-full h-9 bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] rounded-lg px-3 font-mono text-xs text-[#171717] dark:text-[#ededed] outline-none"
+                />
+              </div>
+            </Show>
+            <Show when={props.acmeChallengeType === "dns01_dnspod"}>
+              <div>
+                <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1">
+                  {t("settingsAcmeDnspodSecretIdLabel")}
+                </label>
+                <input
+                  type="text"
+                  autocomplete="off"
+                  placeholder="AKID..."
+                  value={props.acmeDnspodSecretId}
+                  onInput={(e) => props.onAcmeDnspodSecretIdChange(e.currentTarget.value)}
+                  class="w-full h-9 bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] rounded-lg px-3 font-mono text-xs text-[#171717] dark:text-[#ededed] outline-none"
+                />
+              </div>
+              <div>
+                <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1">
+                  {t("settingsAcmeDnspodSecretKeyLabel")}
+                </label>
+                <input
+                  type="password"
+                  autocomplete="off"
+                  placeholder="SecretKey"
+                  value={props.acmeDnspodSecretKey}
+                  onInput={(e) => props.onAcmeDnspodSecretKeyChange(e.currentTarget.value)}
+                  class="w-full h-9 bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] rounded-lg px-3 font-mono text-xs text-[#171717] dark:text-[#ededed] outline-none"
+                />
+              </div>
+            </Show>
           </div>
 
           <Show when={props.acmeStatus?.cert_exists || props.acmeStatus?.last_error}>
