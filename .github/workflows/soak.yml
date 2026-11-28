@@ -14,7 +14,7 @@ on:
       memory_max:
         description: "Soft-router cgroup MemoryMax limit"
         required: true
-        default: "128M"
+        default: "256M"
         type: string
   schedule:
     - cron: "0 4 * * 6"
@@ -45,7 +45,7 @@ jobs:
       - name: Run soak harness with prof-jemalloc
         run: |
           MODE="${{ github.event.inputs.mode || 'weekend' }}"
-          MEM_MAX="${{ github.event.inputs.memory_max || '128M' }}"
+          MEM_MAX="${{ github.event.inputs.memory_max || '256M' }}"
           ./scripts/soak.sh \
             --mode "$MODE" \
             --memory-max "$MEM_MAX" \

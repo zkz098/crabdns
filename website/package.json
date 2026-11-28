@@ -11,18 +11,23 @@
     "pages:dev": "wrangler pages dev dist"
   },
   "dependencies": {
-    "@astrojs/solid-js": "^5.1.0",
+    "@astrojs/solid-js": "^7.1.6",
     "@iconify-json/ri": "^1.2.10",
-    "@unocss/astro": "^66.1.0",
-    "@unocss/preset-icons": "^66.1.0",
-    "@unocss/preset-wind3": "^66.1.0",
-    "@unocss/reset": "^66.1.0",
-    "astro": "^5.7.0",
-    "solid-js": "^1.9.19",
-    "unocss": "^66.1.0"
+    "@unocss/astro": "^66.13.0",
+    "@unocss/preset-icons": "^66.13.0",
+    "@unocss/preset-wind3": "^66.13.0",
+    "@unocss/reset": "^66.13.0",
+    "astro": "^7.4.13",
+    "solid-js": "^1.9.20",
+    "unocss": "^66.13.0"
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.4",
-    "typescript": "^5.8.3"
+    "@astrojs/check": "^0.9.12",
+    "typescript": "^5.9.3"
+  },
+  "pnpm": {
+    "overrides": {
+      "esbuild": ">=0.28.1"
+    }
   }
 }

@@ -369,6 +369,12 @@ export WEB_PORT_ENV="$WEB_PORT"
 START_EPOCH="$(date +%s)"
 echo "[soak] running warmup (${WARMUP_SECS}s)..."
 while [[ ! -f "$WARMUP_DONE" ]]; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[soak] crabdns exited prematurely during warmup; log:" >&2
+    cat "$SERVER_LOG" >&2 || true
+    cat "$SOAK_LOG" >&2 || true
+    exit 1
+  fi
   if ! kill -0 "$SOAK_PID" 2>/dev/null; then
     echo "[soak] dns_soak exited prematurely during warmup; log:" >&2
     cat "$SOAK_LOG" >&2 || true
@@ -386,6 +392,12 @@ fi
 
 echo "[soak] running steady-state soak (${DURATION_SECS}s)..."
 while kill -0 "$SOAK_PID" 2>/dev/null; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[soak] crabdns exited prematurely during steady-state; log:" >&2
+    cat "$SERVER_LOG" >&2 || true
+    cat "$SOAK_LOG" >&2 || true
+    exit 1
+  fi
   now="$(date +%s)"
   collect_sample "steady" "$((now - START_EPOCH))"
   sleep "$SAMPLE_INTERVAL"
