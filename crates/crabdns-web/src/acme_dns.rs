@@ -180,6 +180,12 @@ impl CloudflareDns01 {
         let json: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Cloudflare CreateRecord JSON error ({status}): {e}"))?;
         if json.get("success").and_then(Value::as_bool) != Some(true) {
+            if let Ok(Some(existing_id)) = self.find_existing_txt(&zone_id, fqdn, value).await {
+                return Ok(Dns01RecordHandle::Cloudflare {
+                    zone_id,
+                    record_id: existing_id,
+                });
+            }
             let msg = json
                 .get("errors")
                 .and_then(Value::as_array)
@@ -196,6 +202,45 @@ impl CloudflareDns01 {
             .ok_or_else(|| "Cloudflare CreateRecord missing result.id".to_string())?
             .to_string();
         Ok(Dns01RecordHandle::Cloudflare { zone_id, record_id })
+    }
+
+    async fn find_existing_txt(
+        &self,
+        zone_id: &str,
+        fqdn: &str,
+        value: &str,
+    ) -> Result<Option<String>, String> {
+        let url = format!(
+            "{}/zones/{zone_id}/dns_records?type=TXT&name={fqdn}",
+            self.api_base
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_token))
+            .send()
+            .await
+            .map_err(|e| format!("Cloudflare list TXT failed: {e}"))?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Cloudflare list TXT read failed: {e}"))?;
+        let json: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Cloudflare list TXT JSON error: {e}"))?;
+        if json.get("success").and_then(Value::as_bool) != Some(true) {
+            return Ok(None);
+        }
+        let found = json
+            .get("result")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    let content = item.get("content").and_then(Value::as_str)?;
+                    let id = item.get("id").and_then(Value::as_str)?;
+                    (content == value).then(|| id.to_string())
+                })
+            });
+        Ok(found)
     }
 
     pub async fn delete_txt(&self, zone_id: &str, record_id: &str) -> Result<(), String> {
@@ -367,12 +412,50 @@ impl DnspodDns01 {
             "Value": value,
             "TTL": 600,
         });
-        let resp = self.post_action("CreateRecord", &body).await?;
+        let resp = match self.post_action("CreateRecord", &body).await {
+            Ok(resp) => resp,
+            Err(orig_err) => {
+                if let Ok(Some(existing_id)) =
+                    self.find_existing_txt(&domain, sub_domain, value).await
+                {
+                    return Ok(Dns01RecordHandle::Dnspod {
+                        domain,
+                        record_id: existing_id,
+                    });
+                }
+                return Err(orig_err);
+            }
+        };
         let record_id = resp
             .get("RecordId")
             .and_then(Value::as_u64)
             .ok_or_else(|| "DNSPod CreateRecord missing RecordId".to_string())?;
         Ok(Dns01RecordHandle::Dnspod { domain, record_id })
+    }
+
+    async fn find_existing_txt(
+        &self,
+        domain: &str,
+        sub_domain: &str,
+        value: &str,
+    ) -> Result<Option<u64>, String> {
+        let body = serde_json::json!({
+            "Domain": domain,
+            "Subdomain": sub_domain,
+            "RecordType": "TXT",
+        });
+        let resp = self.post_action("DescribeRecordList", &body).await?;
+        let found = resp
+            .get("RecordList")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter().find_map(|item| {
+                    let item_val = item.get("Value").and_then(Value::as_str)?;
+                    let id = item.get("RecordId").and_then(Value::as_u64)?;
+                    (item_val == value).then_some(id)
+                })
+            });
+        Ok(found)
     }
 
     pub async fn delete_txt(&self, domain: &str, record_id: u64) -> Result<(), String> {
@@ -656,5 +739,111 @@ mod tests {
         assert_eq!(create_call.1["SubDomain"], "_acme-challenge.dns");
         assert_eq!(create_call.1["RecordType"], "TXT");
         assert_eq!(create_call.1["Value"], "txt-val-dp");
+    }
+
+    #[tokio::test]
+    async fn test_cloudflare_and_dnspod_reuse_existing_txt_mock() {
+        use axum::extract::{Path, Query};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::collections::HashMap;
+
+        let cf_app = Router::new()
+            .route(
+                "/zones/{zone_id}/dns_records",
+                post(|Path(_zone_id): Path<String>| async {
+                    Json(serde_json::json!({
+                        "success": false,
+                        "errors": [{ "code": 81058, "message": "An identical record already exists." }]
+                    }))
+                }),
+            )
+            .route(
+                "/zones/{zone_id}/dns_records",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    assert_eq!(q.get("type").map(String::as_str), Some("TXT"));
+                    Json(serde_json::json!({
+                        "success": true,
+                        "result": [
+                            { "id": "rec-other", "content": "other" },
+                            { "id": "rec-existing", "content": "same-txt-val" }
+                        ]
+                    }))
+                }),
+            );
+        let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cf_addr = cf_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(cf_listener, cf_app).await;
+        });
+
+        let cf = CloudflareDns01::with_base(
+            &format!("http://{cf_addr}"),
+            "cf-tok",
+            Some("zone-1".to_string()),
+        )
+        .unwrap();
+        let cf_handle = cf
+            .create_txt("_acme-challenge.example.com", "same-txt-val")
+            .await
+            .unwrap();
+        assert_eq!(
+            cf_handle,
+            Dns01RecordHandle::Cloudflare {
+                zone_id: "zone-1".to_string(),
+                record_id: "rec-existing".to_string(),
+            }
+        );
+
+        let dp_app = Router::new().route(
+            "/",
+            post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                let action = headers
+                    .get("x-tc-action")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                match action {
+                    "DescribeDomain" => Json(serde_json::json!({
+                        "Response": { "DomainInfo": { "Domain": body["Domain"] } }
+                    })),
+                    "CreateRecord" => Json(serde_json::json!({
+                        "Response": { "Error": { "Code": "InvalidParameterValue.RecordExists", "Message": "record exists" } }
+                    })),
+                    "DescribeRecordList" => Json(serde_json::json!({
+                        "Response": {
+                            "RecordList": [
+                                { "RecordId": 111_111, "Value": "other" },
+                                { "RecordId": 888_888, "Value": "same-txt-val" }
+                            ]
+                        }
+                    })),
+                    _ => Json(serde_json::json!({ "Response": {} })),
+                }
+            }),
+        );
+        let dp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dp_addr = dp_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(dp_listener, dp_app).await;
+        });
+
+        let dp = DnspodDns01::with_endpoint(
+            format!("http://{dp_addr}/"),
+            dp_addr.to_string(),
+            "AKIDmock",
+            "SecretMock",
+        )
+        .unwrap();
+        let dp_handle = dp
+            .create_txt("_acme-challenge.example.com", "same-txt-val")
+            .await
+            .unwrap();
+        assert_eq!(
+            dp_handle,
+            Dns01RecordHandle::Dnspod {
+                domain: "example.com".to_string(),
+                record_id: 888_888,
+            }
+        );
     }
 }
