@@ -2,7 +2,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::blocked_services::BlockedServicesConfig;
 use crate::cf_cdn::CfCdnConfig;
@@ -11,40 +10,11 @@ use crate::error::{CoreError, Result};
 use crate::recursor::RecursiveConfig;
 use crate::safesearch::SafeSearchConfig;
 
+pub use crate::config_types::{AcmeChallengeType, BlockMode, StorageProfile};
 pub use crate::split_dns_config::{
     CompiledUpstreamPolicy, ResponseIpRule, SplitDnsMatchMode, SplitDnsRule, UpstreamGroup,
     UpstreamPolicy, UpstreamStrategy,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum BlockMode {
-    #[default]
-    ZeroIp,
-    NxDomain,
-    NoData,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum AcmeChallengeType {
-    #[default]
-    Http01,
-    Dns01Local,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum StorageProfile {
-    #[default]
-    Auto,
-    Embedded,
-    Balanced,
-    Performance,
-}
 
 /// Static startup, listener, and storage-path configuration loaded from CLI/TOML.
 ///

@@ -4,7 +4,7 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME, TXT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
-use crate::config::BlockMode;
+use crate::config_types::BlockMode;
 use crate::error::{CoreError, Result};
 use crate::filter_rules::RewriteAction;
 

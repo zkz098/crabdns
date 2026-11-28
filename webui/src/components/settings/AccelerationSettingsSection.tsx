@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { t } from "../../i18n";
+import { numOrFallback } from "../../utils/num";
 import { InfoTooltip } from "../InfoTooltip";
 import { SplitDnsList } from "../SplitDnsList";
 import { UpstreamGroupsCard } from "../UpstreamGroupsCard";
@@ -291,7 +292,7 @@ export function AccelerationSettingsSection(props: SettingsViewProps) {
                   min={60}
                   value={props.cfCdnIntervalSecs}
                   onInput={(e) =>
-                    props.onCfCdnIntervalSecsChange(Number(e.currentTarget.value) || 1800)
+                    props.onCfCdnIntervalSecsChange(numOrFallback(e.currentTarget.value, 1800))
                   }
                   class={MONO_INPUT_CLASS}
                 />
@@ -304,7 +305,9 @@ export function AccelerationSettingsSection(props: SettingsViewProps) {
                   type="number"
                   min={1}
                   value={props.cfCdnTtlSecs}
-                  onInput={(e) => props.onCfCdnTtlSecsChange(Number(e.currentTarget.value) || 60)}
+                  onInput={(e) =>
+                    props.onCfCdnTtlSecsChange(numOrFallback(e.currentTarget.value, 60))
+                  }
                   class={MONO_INPUT_CLASS}
                 />
               </div>
@@ -350,7 +353,7 @@ export function AccelerationSettingsSection(props: SettingsViewProps) {
                       min={1}
                       value={props.cfCdnConcurrency}
                       onInput={(e) =>
-                        props.onCfCdnConcurrencyChange(Number(e.currentTarget.value) || 50)
+                        props.onCfCdnConcurrencyChange(numOrFallback(e.currentTarget.value, 50))
                       }
                       class={MONO_INPUT_CLASS}
                     />
@@ -363,7 +366,9 @@ export function AccelerationSettingsSection(props: SettingsViewProps) {
                       type="number"
                       min={1}
                       value={props.cfCdnTopN}
-                      onInput={(e) => props.onCfCdnTopNChange(Number(e.currentTarget.value) || 3)}
+                      onInput={(e) =>
+                        props.onCfCdnTopNChange(numOrFallback(e.currentTarget.value, 3))
+                      }
                       class={MONO_INPUT_CLASS}
                     />
                   </div>
@@ -376,7 +381,7 @@ export function AccelerationSettingsSection(props: SettingsViewProps) {
                       min={1}
                       value={props.cfCdnSamplesPerCidr}
                       onInput={(e) =>
-                        props.onCfCdnSamplesPerCidrChange(Number(e.currentTarget.value) || 3)
+                        props.onCfCdnSamplesPerCidrChange(numOrFallback(e.currentTarget.value, 3))
                       }
                       class={MONO_INPUT_CLASS}
                     />

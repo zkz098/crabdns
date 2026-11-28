@@ -1,15 +1,39 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js";
-import { ClientsView } from "./components/ClientsView";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  lazy,
+  onCleanup,
+  onMount,
+  Show,
+  Suspense,
+} from "solid-js";
+import { apiFetch, setUnauthorizedHandler } from "./api/client";
 import { DashboardView } from "./components/DashboardView";
-import { DiagnosticsView } from "./components/DiagnosticsView";
 import { Header } from "./components/Header";
 import { LoginView } from "./components/LoginView";
-import { LogsView } from "./components/LogsView";
 import { MobileNav } from "./components/MobileNav";
-import { RewritesView } from "./components/RewritesView";
-import { RulesView } from "./components/RulesView";
-import { SettingsView } from "./components/SettingsView";
-import { SetupWizardView } from "./components/SetupWizardView";
+import { numOrFallback } from "./utils/num";
+
+const ClientsView = lazy(() =>
+  import("./components/ClientsView").then((m) => ({ default: m.ClientsView })),
+);
+const DiagnosticsView = lazy(() =>
+  import("./components/DiagnosticsView").then((m) => ({ default: m.DiagnosticsView })),
+);
+const LogsView = lazy(() => import("./components/LogsView").then((m) => ({ default: m.LogsView })));
+const RewritesView = lazy(() =>
+  import("./components/RewritesView").then((m) => ({ default: m.RewritesView })),
+);
+const RulesView = lazy(() =>
+  import("./components/RulesView").then((m) => ({ default: m.RulesView })),
+);
+const SettingsView = lazy(() =>
+  import("./components/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+const SetupWizardView = lazy(() =>
+  import("./components/SetupWizardView").then((m) => ({ default: m.SetupWizardView })),
+);
 import type { TabKey, UpdateAction } from "./components/types";
 import { t } from "./i18n";
 import type { AcmeChallengeType } from "./types/AcmeChallengeType";
@@ -266,7 +290,7 @@ export default function App() {
 
   async function fetchSetupStatus(): Promise<boolean> {
     try {
-      const res = await fetch("/api/setup/status");
+      const res = await apiFetch("/api/setup/status");
       if (res.ok) {
         const data: SetupStatusResponse = await res.json();
         setSetupStatus(data);
@@ -282,7 +306,7 @@ export default function App() {
 
   async function handleSetupComplete(payload: SetupCompletePayload): Promise<string | null> {
     try {
-      const res = await fetch("/api/setup/complete", {
+      const res = await apiFetch("/api/setup/complete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -304,7 +328,7 @@ export default function App() {
 
   async function fetchStats() {
     try {
-      const res = await fetch("/api/stats");
+      const res = await apiFetch("/api/stats");
       if (res.ok) setStats(await res.json());
     } catch {
       // ignore transient network errors
@@ -320,7 +344,7 @@ export default function App() {
     if (qtypeFilter()) params.set("qtype", qtypeFilter());
     if (clientFilter()) params.set("client", clientFilter());
     try {
-      const res = await fetch(`/api/logs?${params.toString()}`);
+      const res = await apiFetch(`/api/logs?${params.toString()}`);
       if (res.ok) setLogs(await res.json());
     } catch {
       // ignore
@@ -329,7 +353,7 @@ export default function App() {
 
   async function clearLogs() {
     try {
-      const res = await fetch("/api/logs", { method: "DELETE" });
+      const res = await apiFetch("/api/logs", { method: "DELETE" });
       if (res.ok) {
         setLogs([]);
         setQuickRuleMsg(t("logsClearedMsg"));
@@ -353,7 +377,7 @@ export default function App() {
 
   async function resetStats() {
     try {
-      const res = await fetch("/api/stats/reset", { method: "POST" });
+      const res = await apiFetch("/api/stats/reset", { method: "POST" });
       if (res.ok) {
         setStats(await res.json());
         setStatsResetMsg(t("statsResetMsg"));
@@ -370,7 +394,7 @@ export default function App() {
     setBackupIsError(false);
     setBackupMessage("");
     try {
-      const res = await fetch("/api/backup");
+      const res = await apiFetch("/api/backup");
       if (res.ok) {
         const data = await res.json();
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
@@ -398,7 +422,7 @@ export default function App() {
 
   async function fetchConfigHistory() {
     try {
-      const res = await fetch("/api/config/history");
+      const res = await apiFetch("/api/config/history");
       if (res.ok) {
         const list: ConfigSnapshotMeta[] = await res.json();
         setConfigHistory(list);
@@ -413,7 +437,7 @@ export default function App() {
     setBackupIsError(false);
     setBackupMessage("");
     try {
-      const res = await fetch(`/api/config/rollback/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/config/rollback/${encodeURIComponent(id)}`, {
         method: "POST",
       });
       if (res.ok) {
@@ -436,7 +460,7 @@ export default function App() {
 
   async function fetchSplitDnsStatus() {
     try {
-      const res = await fetch("/api/split-dns/status");
+      const res = await apiFetch("/api/split-dns/status");
       if (res.ok) {
         const list: SplitDnsSourceStatus[] = await res.json();
         setSplitDnsStatuses(list);
@@ -451,7 +475,7 @@ export default function App() {
     setConfigIsError(false);
     setConfigMessage("");
     try {
-      const res = await fetch("/api/split-dns/refresh", { method: "POST" });
+      const res = await apiFetch("/api/split-dns/refresh", { method: "POST" });
       if (res.ok) {
         const body = (await res.json()) as SplitDnsRefreshSummary;
         if (body.sources) {
@@ -493,7 +517,7 @@ export default function App() {
         setBackupMessage(t("backupInvalidFileMsg"));
         return;
       }
-      const res = await fetch("/api/backup", {
+      const res = await apiFetch("/api/backup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(parsed),
@@ -529,7 +553,7 @@ export default function App() {
 
   async function fetchUpdateStatus() {
     try {
-      const res = await fetch("/api/update/status", { cache: "no-store" });
+      const res = await apiFetch("/api/update/status", { cache: "no-store" });
       if (res.ok) {
         setUpdateStatus(await res.json());
       }
@@ -571,7 +595,7 @@ export default function App() {
     setUpdateIsError(false);
     setUpdateMessage("");
     try {
-      const res = await fetch("/api/update/check", { method: "POST" });
+      const res = await apiFetch("/api/update/check", { method: "POST" });
       if (res.ok) {
         const data: UpdateStatusResponse = await res.json();
         setUpdateStatus(data);
@@ -601,7 +625,7 @@ export default function App() {
     setUpdateIsError(false);
     setUpdateMessage("");
     try {
-      const res = await fetch("/api/update/apply", { method: "POST" });
+      const res = await apiFetch("/api/update/apply", { method: "POST" });
       if (res.ok) {
         const data: UpdateStatusResponse = await res.json();
         setUpdateStatus(data);
@@ -626,7 +650,7 @@ export default function App() {
     setUpdateIsError(false);
     setUpdateMessage(t("updateRestartingMsg"));
     try {
-      const res = await fetch("/api/system/restart", { method: "POST" });
+      const res = await apiFetch("/api/system/restart", { method: "POST" });
       if (!res.ok) {
         setUpdateIsError(true);
         const errBody = await res.json().catch(() => null);
@@ -638,7 +662,7 @@ export default function App() {
       let reconnected = false;
       for (let attempt = 0; attempt < 30; attempt++) {
         try {
-          const healthRes = await fetch("/api/health", { cache: "no-store" });
+          const healthRes = await apiFetch("/api/health", { cache: "no-store" });
           if (healthRes.ok) {
             reconnected = true;
             break;
@@ -665,7 +689,7 @@ export default function App() {
 
   async function fetchRules() {
     try {
-      const res = await fetch("/api/rules");
+      const res = await apiFetch("/api/rules");
       if (res.ok) {
         const data: RulesPayload = await res.json();
         setRulesText(data.rules_text ?? "");
@@ -684,7 +708,7 @@ export default function App() {
 
   async function fetchSubscriptions() {
     try {
-      const res = await fetch("/api/subscriptions");
+      const res = await apiFetch("/api/subscriptions");
       if (res.ok) {
         setSubscriptions(await res.json());
       }
@@ -696,7 +720,7 @@ export default function App() {
   async function addSubscription(payload: CreateSubscriptionPayload): Promise<boolean> {
     setAddingSub(true);
     try {
-      const res = await fetch("/api/subscriptions", {
+      const res = await apiFetch("/api/subscriptions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -725,7 +749,7 @@ export default function App() {
 
   async function toggleSubscription(sub: FilterSubscription) {
     try {
-      const res = await fetch(`/api/subscriptions/${encodeURIComponent(sub.id)}`, {
+      const res = await apiFetch(`/api/subscriptions/${encodeURIComponent(sub.id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: !sub.enabled }),
@@ -745,7 +769,7 @@ export default function App() {
   async function refreshSubscription(id: string) {
     setRefreshingIds((prev) => ({ ...prev, [id]: true }));
     try {
-      const res = await fetch(`/api/subscriptions/${encodeURIComponent(id)}/refresh`, {
+      const res = await apiFetch(`/api/subscriptions/${encodeURIComponent(id)}/refresh`, {
         method: "POST",
       });
       if (res.ok) {
@@ -777,7 +801,7 @@ export default function App() {
 
   async function fetchSubscriptionProgress() {
     try {
-      const res = await fetch("/api/subscriptions/progress", { cache: "no-store" });
+      const res = await apiFetch("/api/subscriptions/progress", { cache: "no-store" });
       if (res.ok) {
         setSubProgress(await res.json());
       }
@@ -804,7 +828,7 @@ export default function App() {
   async function refreshAllSubscriptions() {
     setRefreshingAll(true);
     try {
-      const res = await fetch("/api/subscriptions/refresh", { method: "POST" });
+      const res = await apiFetch("/api/subscriptions/refresh", { method: "POST" });
       if (res.ok) {
         setSubscriptions(await res.json());
         await fetchStats();
@@ -821,7 +845,7 @@ export default function App() {
 
   async function deleteSubscription(id: string) {
     try {
-      const res = await fetch(`/api/subscriptions/${encodeURIComponent(id)}`, {
+      const res = await apiFetch(`/api/subscriptions/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
       if (res.ok) {
@@ -987,7 +1011,7 @@ export default function App() {
 
   async function fetchClients() {
     try {
-      const res = await fetch("/api/clients");
+      const res = await apiFetch("/api/clients");
       if (res.ok) setClientsOverview(await res.json());
     } catch {
       // ignore
@@ -997,7 +1021,7 @@ export default function App() {
   async function mutateClientsApi(url: string, method: string, body?: unknown): Promise<boolean> {
     setClientsSaving(true);
     try {
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -1050,7 +1074,7 @@ export default function App() {
 
   async function fetchRewrites() {
     try {
-      const res = await fetch("/api/rewrites");
+      const res = await apiFetch("/api/rewrites");
       if (res.ok) setRewrites(await res.json());
     } catch {
       // ignore
@@ -1065,7 +1089,7 @@ export default function App() {
   ): Promise<boolean> {
     setRewritesSaving(true);
     try {
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method,
         headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
         body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -1110,7 +1134,7 @@ export default function App() {
 
   async function fetchTlsStatus() {
     try {
-      const res = await fetch("/api/tls/status");
+      const res = await apiFetch("/api/tls/status");
       if (res.ok) setTlsStatus(await res.json());
     } catch {
       // ignore
@@ -1119,7 +1143,7 @@ export default function App() {
 
   async function fetchAcmeStatus() {
     try {
-      const res = await fetch("/api/acme/status");
+      const res = await apiFetch("/api/acme/status");
       if (res.ok) setAcmeStatus(await res.json());
     } catch {
       // ignore
@@ -1128,7 +1152,7 @@ export default function App() {
 
   async function fetchCfCdnStatus() {
     try {
-      const res = await fetch("/api/cf-cdn/status");
+      const res = await apiFetch("/api/cf-cdn/status");
       if (res.ok) {
         const data: CfCdnStatus = await res.json();
         setCfCdnStatus(data);
@@ -1140,7 +1164,7 @@ export default function App() {
 
   async function runCfCdnSpeedtest() {
     try {
-      const res = await fetch("/api/cf-cdn/test", { method: "POST" });
+      const res = await apiFetch("/api/cf-cdn/test", { method: "POST" });
       if (res.ok) {
         const data: CfCdnStatus = await res.json();
         setCfCdnStatus(data);
@@ -1163,7 +1187,7 @@ export default function App() {
     setAcmeIsError(false);
     setAcmeMessage("");
     try {
-      const res = await fetch("/api/acme/issue", { method: "POST" });
+      const res = await apiFetch("/api/acme/issue", { method: "POST" });
       if (res.ok) {
         setAcmeStatus(await res.json());
         setAcmeMessage(t("settingsAcmeIssuedOk"));
@@ -1186,7 +1210,7 @@ export default function App() {
     setTlsIsError(false);
     setTlsMessage("");
     try {
-      const res = await fetch("/api/tls/reload", {
+      const res = await apiFetch("/api/tls/reload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1213,7 +1237,7 @@ export default function App() {
 
   async function fetchBlockingStatus() {
     try {
-      const res = await fetch("/api/blocking/status");
+      const res = await apiFetch("/api/blocking/status");
       if (res.ok) setBlockingStatus(await res.json());
     } catch {
       // ignore
@@ -1222,7 +1246,7 @@ export default function App() {
 
   async function pauseBlocking(durationSecs: number | null) {
     try {
-      const res = await fetch("/api/blocking/pause", {
+      const res = await apiFetch("/api/blocking/pause", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ duration_secs: durationSecs }),
@@ -1235,7 +1259,7 @@ export default function App() {
 
   async function resumeBlocking() {
     try {
-      const res = await fetch("/api/blocking/resume", { method: "POST" });
+      const res = await apiFetch("/api/blocking/resume", { method: "POST" });
       if (res.ok) setBlockingStatus(await res.json());
     } catch {
       // ignore
@@ -1244,7 +1268,7 @@ export default function App() {
 
   async function flushCache() {
     try {
-      const res = await fetch("/api/cache/flush", { method: "POST" });
+      const res = await apiFetch("/api/cache/flush", { method: "POST" });
       if (res.ok) {
         setCacheFlushedMsg(t("cacheFlushed"));
         setTimeout(() => setCacheFlushedMsg(""), 2500);
@@ -1257,7 +1281,7 @@ export default function App() {
 
   async function quickRule(domain: string, action: "allow" | "block") {
     try {
-      const res = await fetch("/api/rules/quick", {
+      const res = await apiFetch("/api/rules/quick", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ domain, action }),
@@ -1280,7 +1304,7 @@ export default function App() {
     clientId?: string | null,
   ): Promise<TestRuleResponse | null> {
     try {
-      const res = await fetch("/api/rules/test", {
+      const res = await apiFetch("/api/rules/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1299,7 +1323,7 @@ export default function App() {
 
   async function fetchUpstreamHealth() {
     try {
-      const res = await fetch("/api/upstreams/health");
+      const res = await apiFetch("/api/upstreams/health");
       if (res.ok) setUpstreamHealth(await res.json());
     } catch {
       // ignore
@@ -1309,7 +1333,7 @@ export default function App() {
   async function probeUpstreams() {
     setProbingUpstreams(true);
     try {
-      const res = await fetch("/api/upstreams/health", { method: "POST" });
+      const res = await apiFetch("/api/upstreams/health", { method: "POST" });
       if (res.ok) setUpstreamHealth(await res.json());
     } catch {
       // ignore
@@ -1335,7 +1359,7 @@ export default function App() {
     setProbingCapabilities(true);
     setProbeCapabilitiesError("");
     try {
-      const res = await fetch("/api/upstreams/probe", {
+      const res = await apiFetch("/api/upstreams/probe", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1365,7 +1389,7 @@ export default function App() {
 
   async function fetchAuthStatus(): Promise<boolean> {
     try {
-      const res = await fetch("/api/auth/status");
+      const res = await apiFetch("/api/auth/status");
       if (res.ok) {
         const data: AuthStatusResponse = await res.json();
         setAuthEnabled(data.auth_enabled);
@@ -1383,7 +1407,7 @@ export default function App() {
 
   async function handleLogin(username: string, password: string): Promise<string | null> {
     try {
-      const res = await fetch("/api/auth/login", {
+      const res = await apiFetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username, password }),
@@ -1414,7 +1438,7 @@ export default function App() {
 
   async function handleLogout() {
     try {
-      await fetch("/api/auth/logout", { method: "POST" });
+      await apiFetch("/api/auth/logout", { method: "POST" });
     } catch {
       // ignore
     }
@@ -1425,7 +1449,7 @@ export default function App() {
     setAuthIsError(false);
     setAuthMessage("");
     try {
-      const res = await fetch("/api/auth/settings", {
+      const res = await apiFetch("/api/auth/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1451,7 +1475,7 @@ export default function App() {
 
   async function fetchBlockedServiceCatalog() {
     try {
-      const res = await fetch("/api/blocked-services");
+      const res = await apiFetch("/api/blocked-services");
       if (res.ok) {
         const data: BlockedServiceInfo[] = await res.json();
         setBlockedServiceCatalog(data);
@@ -1463,7 +1487,7 @@ export default function App() {
 
   async function fetchConfig() {
     try {
-      const res = await fetch("/api/config");
+      const res = await apiFetch("/api/config");
       if (res.ok) {
         const data: ConfigResponse = await res.json();
         applyConfigToForm(data);
@@ -1479,7 +1503,7 @@ export default function App() {
   async function saveRules() {
     setSaveMessage(t("rulesSaving"));
     try {
-      const res = await fetch("/api/rules", {
+      const res = await apiFetch("/api/rules", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rules_text: rulesText(), enabled: rulesEnabled() }),
@@ -1517,7 +1541,7 @@ export default function App() {
       serve_stale_enabled: serveStaleEnabled(),
       upstream_timeout_ms: Number(upstreamTimeoutMs()),
       log_retention_hours: Number(logRetentionHours()),
-      log_max_disk_mb: Number(logMaxDiskMb()) || 256,
+      log_max_disk_mb: numOrFallback(logMaxDiskMb(), 256),
       block_mode: blockMode(),
       allow_cidrs: parseLines(allowCidrsText()),
       deny_cidrs: parseLines(denyCidrsText()),
@@ -1571,13 +1595,13 @@ export default function App() {
       cf_cdn: {
         enabled: cfCdnEnabled(),
         ipv6_enabled: cfCdnIpv6Enabled(),
-        interval_secs: Number(cfCdnIntervalSecs()) || 1800,
+        interval_secs: numOrFallback(cfCdnIntervalSecs(), 1800),
         speedtest_url:
           cfCdnSpeedtestUrl().trim() || "https://speed.cloudflare.com/__down?bytes=99999999",
-        concurrency: Number(cfCdnConcurrency()) || 50,
-        top_n: Number(cfCdnTopN()) || 3,
-        samples_per_cidr: Number(cfCdnSamplesPerCidr()) || 3,
-        ttl_secs: Number(cfCdnTtlSecs()) || 60,
+        concurrency: numOrFallback(cfCdnConcurrency(), 50),
+        top_n: numOrFallback(cfCdnTopN(), 3),
+        samples_per_cidr: numOrFallback(cfCdnSamplesPerCidr(), 3),
+        ttl_secs: numOrFallback(cfCdnTtlSecs(), 60),
         excluded_domains: parseLines(cfCdnExcludedDomainsText()),
         custom_ipv4_cidrs: parseLines(cfCdnCustomIpv4CidrsText()),
         custom_ipv6_cidrs: parseLines(cfCdnCustomIpv6CidrsText()),
@@ -1585,13 +1609,13 @@ export default function App() {
       ede_enabled: edeEnabled(),
       dns_cookies_enabled: dnsCookiesEnabled(),
       dns_cookies_require_valid: dnsCookiesRequireValid(),
-      max_udp_payload_size: Number(maxUdpPayloadSize()) || 1232,
+      max_udp_payload_size: numOrFallback(maxUdpPayloadSize(), 1232),
       rrl_enabled: rrlEnabled(),
-      rrl_responses_per_second: Number(rrlResponsesPerSecond()) || 10,
-      rrl_slip: Number(rrlSlip()) || 0,
-      rrl_window_secs: Number(rrlWindowSecs()) || 15,
+      rrl_responses_per_second: numOrFallback(rrlResponsesPerSecond(), 10),
+      rrl_slip: numOrFallback(rrlSlip(), 0),
+      rrl_window_secs: numOrFallback(rrlWindowSecs(), 15),
       storage_profile: storageProfile(),
-      disk_min_free_mb: Number(diskMinFreeMb()) || 0,
+      disk_min_free_mb: numOrFallback(diskMinFreeMb(), 0),
       confirm_timeout_secs: null,
       acme_enabled: acmeEnabled(),
       acme_domains: acmeDomainsText()
@@ -1606,7 +1630,7 @@ export default function App() {
     };
 
     try {
-      const res = await fetch("/api/config", {
+      const res = await apiFetch("/api/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -1750,6 +1774,9 @@ export default function App() {
   });
 
   onMount(() => {
+    setUnauthorizedHandler(() => {
+      setAuthenticated(false);
+    });
     void fetchSetupStatus().then((needsSetup) => {
       if (needsSetup) return;
       void fetchAuthStatus().then((ok) => {
@@ -1767,6 +1794,7 @@ export default function App() {
     }
 
     onCleanup(() => {
+      setUnauthorizedHandler(null);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
@@ -1777,7 +1805,11 @@ export default function App() {
   return (
     <Show
       when={!setupChecked() || !setupStatus()?.setup_required}
-      fallback={<SetupWizardView status={setupStatus()!} onComplete={handleSetupComplete} />}
+      fallback={
+        <Suspense>
+          <SetupWizardView status={setupStatus()!} onComplete={handleSetupComplete} />
+        </Suspense>
+      }
     >
       <Show
         when={!authChecked() || !authEnabled() || authenticated()}
@@ -1807,327 +1839,329 @@ export default function App() {
               />
             </Show>
 
-            <Show when={tab() === "diagnostics"}>
-              <DiagnosticsView onNavigateTab={(next) => handleSelectTab(next as TabKey)} />
-            </Show>
+            <Suspense>
+              <Show when={tab() === "diagnostics"}>
+                <DiagnosticsView onNavigateTab={(next) => handleSelectTab(next as TabKey)} />
+              </Show>
 
-            <Show when={tab() === "clients"}>
-              <ClientsView
-                overview={clientsOverview()}
-                blockedServiceCatalog={blockedServiceCatalog()}
-                message={clientsMessage()}
-                isError={clientsIsError()}
-                saving={clientsSaving()}
-                onCreateGroup={createClientGroup}
-                onUpdateGroup={updateClientGroup}
-                onDeleteGroup={deleteClientGroup}
-                onCreateClient={createClientProfile}
-                onUpdateClient={updateClientProfile}
-                onDeleteClient={deleteClientProfile}
-                onRefresh={() => void fetchClients()}
-              />
-            </Show>
+              <Show when={tab() === "clients"}>
+                <ClientsView
+                  overview={clientsOverview()}
+                  blockedServiceCatalog={blockedServiceCatalog()}
+                  message={clientsMessage()}
+                  isError={clientsIsError()}
+                  saving={clientsSaving()}
+                  onCreateGroup={createClientGroup}
+                  onUpdateGroup={updateClientGroup}
+                  onDeleteGroup={deleteClientGroup}
+                  onCreateClient={createClientProfile}
+                  onUpdateClient={updateClientProfile}
+                  onDeleteClient={deleteClientProfile}
+                  onRefresh={() => void fetchClients()}
+                />
+              </Show>
 
-            <Show when={tab() === "logs"}>
-              <LogsView
-                logs={logs()}
-                search={search()}
-                onSearchChange={setSearch}
-                outcomeFilter={outcomeFilter()}
-                onOutcomeChange={setOutcomeFilter}
-                protocolFilter={protocolFilter()}
-                onProtocolChange={setProtocolFilter}
-                qtypeFilter={qtypeFilter()}
-                onQtypeChange={setQtypeFilter}
-                clientFilter={clientFilter()}
-                onClientChange={setClientFilter}
-                onRefresh={fetchLogs}
-                onClearLogs={clearLogs}
-                onExportLogs={exportLogsJson}
-                onQuickRule={quickRule}
-                quickRuleMsg={quickRuleMsg()}
-              />
-            </Show>
+              <Show when={tab() === "logs"}>
+                <LogsView
+                  logs={logs()}
+                  search={search()}
+                  onSearchChange={setSearch}
+                  outcomeFilter={outcomeFilter()}
+                  onOutcomeChange={setOutcomeFilter}
+                  protocolFilter={protocolFilter()}
+                  onProtocolChange={setProtocolFilter}
+                  qtypeFilter={qtypeFilter()}
+                  onQtypeChange={setQtypeFilter}
+                  clientFilter={clientFilter()}
+                  onClientChange={setClientFilter}
+                  onRefresh={fetchLogs}
+                  onClearLogs={clearLogs}
+                  onExportLogs={exportLogsJson}
+                  onQuickRule={quickRule}
+                  quickRuleMsg={quickRuleMsg()}
+                />
+              </Show>
 
-            <Show when={tab() === "rules"}>
-              <RulesView
-                rulesText={rulesText()}
-                rulesEnabled={rulesEnabled()}
-                onRulesChange={setRulesText}
-                onRulesEnabledChange={(next) => {
-                  setRulesEnabled(next);
-                  void saveRules();
-                }}
-                saveMessage={saveMessage()}
-                onSave={saveRules}
-                subscriptions={subscriptions()}
-                subMessage={subMessage()}
-                subIsError={subIsError()}
-                refreshingIds={refreshingIds()}
-                refreshingAll={refreshingAll()}
-                addingSub={addingSub()}
-                subProgress={subProgress()}
-                onAddSubscription={addSubscription}
-                onToggleSubscription={toggleSubscription}
-                onRefreshSubscription={refreshSubscription}
-                onRefreshAllSubscriptions={refreshAllSubscriptions}
-                onDeleteSubscription={deleteSubscription}
-                onTestRule={testRule}
-              />
-            </Show>
+              <Show when={tab() === "rules"}>
+                <RulesView
+                  rulesText={rulesText()}
+                  rulesEnabled={rulesEnabled()}
+                  onRulesChange={setRulesText}
+                  onRulesEnabledChange={(next) => {
+                    setRulesEnabled(next);
+                    void saveRules();
+                  }}
+                  saveMessage={saveMessage()}
+                  onSave={saveRules}
+                  subscriptions={subscriptions()}
+                  subMessage={subMessage()}
+                  subIsError={subIsError()}
+                  refreshingIds={refreshingIds()}
+                  refreshingAll={refreshingAll()}
+                  addingSub={addingSub()}
+                  subProgress={subProgress()}
+                  onAddSubscription={addSubscription}
+                  onToggleSubscription={toggleSubscription}
+                  onRefreshSubscription={refreshSubscription}
+                  onRefreshAllSubscriptions={refreshAllSubscriptions}
+                  onDeleteSubscription={deleteSubscription}
+                  onTestRule={testRule}
+                />
+              </Show>
 
-            <Show when={tab() === "rewrites"}>
-              <RewritesView
-                rewrites={rewrites()}
-                message={rewritesMessage()}
-                isError={rewritesIsError()}
-                saving={rewritesSaving()}
-                onCreate={createRewrite}
-                onUpdate={updateRewrite}
-                onDelete={deleteRewrite}
-                onRefresh={() => void fetchRewrites()}
-              />
-            </Show>
+              <Show when={tab() === "rewrites"}>
+                <RewritesView
+                  rewrites={rewrites()}
+                  message={rewritesMessage()}
+                  isError={rewritesIsError()}
+                  saving={rewritesSaving()}
+                  onCreate={createRewrite}
+                  onUpdate={updateRewrite}
+                  onDelete={deleteRewrite}
+                  onRefresh={() => void fetchRewrites()}
+                />
+              </Show>
 
-            <Show when={tab() === "settings"}>
-              <SettingsView
-                configData={configData()}
-                upstreamsText={upstreamsText()}
-                onUpstreamsChange={setUpstreamsText}
-                bootstrapDnsText={bootstrapDnsText()}
-                onBootstrapDnsChange={setBootstrapDnsText}
-                upstreamStrategy={upstreamStrategy()}
-                onUpstreamStrategyChange={setUpstreamStrategy}
-                upstreamHealth={upstreamHealth()}
-                probingUpstreams={probingUpstreams()}
-                onProbeUpstreams={probeUpstreams}
-                upstreamCapabilities={upstreamCapabilities()}
-                probingCapabilities={probingCapabilities()}
-                probeCapabilitiesError={probeCapabilitiesError()}
-                onProbeCapabilities={probeUpstreamCapabilities}
-                onReplaceUpstream={replaceUpstreamLine}
-                blockMode={blockMode()}
-                onBlockModeChange={setBlockMode}
-                allowCidrsText={allowCidrsText()}
-                onAllowCidrsChange={setAllowCidrsText}
-                denyCidrsText={denyCidrsText()}
-                onDenyCidrsChange={setDenyCidrsText}
-                rateLimitQps={rateLimitQps()}
-                onRateLimitChange={setRateLimitQps}
-                cacheSize={cacheSize()}
-                onCacheSizeChange={setCacheSize}
-                upstreamTimeoutMs={upstreamTimeoutMs()}
-                onUpstreamTimeoutChange={setUpstreamTimeoutMs}
-                logRetentionHours={logRetentionHours()}
-                onLogRetentionChange={setLogRetentionHours}
-                logMaxDiskMb={logMaxDiskMb()}
-                onLogMaxDiskMbChange={setLogMaxDiskMb}
-                optimisticCache={optimisticCache()}
-                onOptimisticCacheChange={setOptimisticCache}
-                cacheMinTtlSecs={cacheMinTtlSecs()}
-                onCacheMinTtlChange={setCacheMinTtlSecs}
-                cacheMaxTtlSecs={cacheMaxTtlSecs()}
-                onCacheMaxTtlChange={setCacheMaxTtlSecs}
-                cachePrefetchEnabled={cachePrefetchEnabled()}
-                onCachePrefetchChange={setCachePrefetchEnabled}
-                cachePersistEnabled={cachePersistEnabled()}
-                onCachePersistChange={setCachePersistEnabled}
-                serveStaleEnabled={serveStaleEnabled()}
-                onServeStaleChange={setServeStaleEnabled}
-                splitDnsRules={splitDnsRules()}
-                onSplitDnsChange={setSplitDnsRules}
-                upstreamGroups={upstreamGroups()}
-                onUpstreamGroupsChange={setUpstreamGroups}
-                splitDnsMatchMode={splitDnsMatchMode()}
-                onSplitDnsMatchModeChange={setSplitDnsMatchMode}
-                splitDnsBeforeClientUpstreams={splitDnsBeforeClientUpstreams()}
-                onSplitDnsBeforeClientUpstreamsChange={setSplitDnsBeforeClientUpstreams}
-                splitDnsRefreshIntervalSecs={splitDnsRefreshIntervalSecs()}
-                onSplitDnsRefreshIntervalSecsChange={setSplitDnsRefreshIntervalSecs}
-                splitDnsStatuses={splitDnsStatuses()}
-                refreshingSplitDns={refreshingSplitDns()}
-                onRefreshSplitDns={refreshSplitDnsLists}
-                cnameCloakingBlocking={cnameCloakingBlocking()}
-                onCnameCloakingChange={setCnameCloakingBlocking}
-                dohEnabled={dohEnabled()}
-                onDohEnabledChange={setDohEnabled}
-                allowPrivateSubscriptions={allowPrivateSubscriptions()}
-                onAllowPrivateSubscriptionsChange={setAllowPrivateSubscriptions}
-                ecsEnabled={ecsEnabled()}
-                onEcsEnabledChange={setEcsEnabled}
-                ecsCustomIp={ecsCustomIp()}
-                onEcsCustomIpChange={setEcsCustomIp}
-                ecsIpv4Prefix={ecsIpv4Prefix()}
-                onEcsIpv4PrefixChange={setEcsIpv4Prefix}
-                ecsIpv6Prefix={ecsIpv6Prefix()}
-                onEcsIpv6PrefixChange={setEcsIpv6Prefix}
-                dnssecEnabled={dnssecEnabled()}
-                onDnssecEnabledChange={setDnssecEnabled}
-                dnssecStrictClock={dnssecStrictClock()}
-                onDnssecStrictClockChange={setDnssecStrictClock}
-                dnssecAutoRollover={dnssecAutoRollover()}
-                onDnssecAutoRolloverChange={setDnssecAutoRollover}
-                dnssecTrustAnchorsText={dnssecTrustAnchorsText()}
-                onDnssecTrustAnchorsChange={setDnssecTrustAnchorsText}
-                dnssecNtas={dnssecNtas()}
-                onDnssecNtasChange={setDnssecNtas}
-                edeEnabled={edeEnabled()}
-                onEdeEnabledChange={setEdeEnabled}
-                dnsCookiesEnabled={dnsCookiesEnabled()}
-                onDnsCookiesEnabledChange={setDnsCookiesEnabled}
-                dnsCookiesRequireValid={dnsCookiesRequireValid()}
-                onDnsCookiesRequireValidChange={setDnsCookiesRequireValid}
-                maxUdpPayloadSize={maxUdpPayloadSize()}
-                onMaxUdpPayloadSizeChange={setMaxUdpPayloadSize}
-                rrlEnabled={rrlEnabled()}
-                onRrlEnabledChange={setRrlEnabled}
-                rrlResponsesPerSecond={rrlResponsesPerSecond()}
-                onRrlResponsesPerSecondChange={setRrlResponsesPerSecond}
-                rrlSlip={rrlSlip()}
-                onRrlSlipChange={setRrlSlip}
-                rrlWindowSecs={rrlWindowSecs()}
-                onRrlWindowSecsChange={setRrlWindowSecs}
-                hostsEnabled={hostsEnabled()}
-                onHostsEnabledChange={setHostsEnabled}
-                hostsPath={hostsPath()}
-                onHostsPathChange={setHostsPath}
-                dhcpLeasesEnabled={dhcpLeasesEnabled()}
-                onDhcpLeasesEnabledChange={setDhcpLeasesEnabled}
-                dhcpLeasesPath={dhcpLeasesPath()}
-                onDhcpLeasesPathChange={setDhcpLeasesPath}
-                dhcpLeasesForwardEnabled={dhcpLeasesForwardEnabled()}
-                onDhcpLeasesForwardEnabledChange={setDhcpLeasesForwardEnabled}
-                dhcpLeasesDomain={dhcpLeasesDomain()}
-                onDhcpLeasesDomainChange={setDhcpLeasesDomain}
-                mdnsEnabled={mdnsEnabled()}
-                onMdnsEnabledChange={setMdnsEnabled}
-                llmnrEnabled={llmnrEnabled()}
-                onLlmnrEnabledChange={setLlmnrEnabled}
-                sniClientIdHostnamesText={sniClientIdHostnamesText()}
-                onSniClientIdHostnamesChange={setSniClientIdHostnamesText}
-                privatePtrEnabled={privatePtrEnabled()}
-                onPrivatePtrEnabledChange={setPrivatePtrEnabled}
-                privatePtrUpstreamsText={privatePtrUpstreamsText()}
-                onPrivatePtrUpstreamsChange={setPrivatePtrUpstreamsText}
-                blockLocalDomains={blockLocalDomains()}
-                onBlockLocalDomainsChange={setBlockLocalDomains}
-                suppressLocalDomainLogs={suppressLocalDomainLogs()}
-                onSuppressLocalDomainLogsChange={setSuppressLocalDomainLogs}
-                ddrEnabled={ddrEnabled()}
-                onDdrEnabledChange={setDdrEnabled}
-                ddrHostname={ddrHostname()}
-                onDdrHostnameChange={setDdrHostname}
-                dnsRebindingProtection={dnsRebindingProtection()}
-                onDnsRebindingProtectionChange={setDnsRebindingProtection}
-                blockAnyQueries={blockAnyQueries()}
-                onBlockAnyQueriesChange={setBlockAnyQueries}
-                trustedProxiesText={trustedProxiesText()}
-                onTrustedProxiesChange={setTrustedProxiesText}
-                trustedForwardersText={trustedForwardersText()}
-                onTrustedForwardersChange={setTrustedForwardersText}
-                rdnsEnabled={rdnsEnabled()}
-                onRdnsEnabledChange={setRdnsEnabled}
-                safesearch={safesearch()}
-                onSafesearchChange={setSafesearch}
-                blockedServices={blockedServices()}
-                onBlockedServicesChange={setBlockedServices}
-                blockedServiceCatalog={blockedServiceCatalog()}
-                recursive={recursive()}
-                onRecursiveChange={setRecursive}
-                dns64Enabled={dns64Enabled()}
-                onDns64EnabledChange={setDns64Enabled}
-                dns64PrefixesText={dns64PrefixesText()}
-                onDns64PrefixesChange={setDns64PrefixesText}
-                svcbStripEch={svcbStripEch()}
-                onSvcbStripEchChange={setSvcbStripEch}
-                svcbStripHints={svcbStripHints()}
-                onSvcbStripHintsChange={setSvcbStripHints}
-                cfCdnEnabled={cfCdnEnabled()}
-                onCfCdnEnabledChange={setCfCdnEnabled}
-                cfCdnIpv6Enabled={cfCdnIpv6Enabled()}
-                onCfCdnIpv6EnabledChange={setCfCdnIpv6Enabled}
-                cfCdnIntervalSecs={cfCdnIntervalSecs()}
-                onCfCdnIntervalSecsChange={setCfCdnIntervalSecs}
-                cfCdnTtlSecs={cfCdnTtlSecs()}
-                onCfCdnTtlSecsChange={setCfCdnTtlSecs}
-                cfCdnSpeedtestUrl={cfCdnSpeedtestUrl()}
-                onCfCdnSpeedtestUrlChange={setCfCdnSpeedtestUrl}
-                cfCdnExcludedDomainsText={cfCdnExcludedDomainsText()}
-                onCfCdnExcludedDomainsChange={setCfCdnExcludedDomainsText}
-                cfCdnConcurrency={cfCdnConcurrency()}
-                onCfCdnConcurrencyChange={setCfCdnConcurrency}
-                cfCdnTopN={cfCdnTopN()}
-                onCfCdnTopNChange={setCfCdnTopN}
-                cfCdnSamplesPerCidr={cfCdnSamplesPerCidr()}
-                onCfCdnSamplesPerCidrChange={setCfCdnSamplesPerCidr}
-                cfCdnCustomIpv4CidrsText={cfCdnCustomIpv4CidrsText()}
-                onCfCdnCustomIpv4CidrsChange={setCfCdnCustomIpv4CidrsText}
-                cfCdnCustomIpv6CidrsText={cfCdnCustomIpv6CidrsText()}
-                onCfCdnCustomIpv6CidrsChange={setCfCdnCustomIpv6CidrsText}
-                cfCdnStatus={cfCdnStatus()}
-                onRunCfCdnSpeedtest={() => void runCfCdnSpeedtest()}
-                storageProfile={storageProfile()}
-                onStorageProfileChange={setStorageProfile}
-                diskMinFreeMb={diskMinFreeMb()}
-                onDiskMinFreeMbChange={setDiskMinFreeMb}
-                tlsCertPath={tlsCertPath()}
-                onTlsCertPathChange={setTlsCertPath}
-                tlsKeyPath={tlsKeyPath()}
-                onTlsKeyPathChange={setTlsKeyPath}
-                tlsStatus={tlsStatus()}
-                reloadingTls={reloadingTls()}
-                tlsMessage={tlsMessage()}
-                tlsIsError={tlsIsError()}
-                onReloadTls={() => void reloadTls()}
-                acmeEnabled={acmeEnabled()}
-                onAcmeEnabledChange={setAcmeEnabled}
-                acmeDomainsText={acmeDomainsText()}
-                onAcmeDomainsChange={setAcmeDomainsText}
-                acmeEmail={acmeEmail()}
-                onAcmeEmailChange={setAcmeEmail}
-                acmeDirectoryUrl={acmeDirectoryUrl()}
-                onAcmeDirectoryUrlChange={setAcmeDirectoryUrl}
-                acmeChallengeType={acmeChallengeType()}
-                onAcmeChallengeTypeChange={setAcmeChallengeType}
-                acmeHttpListen={acmeHttpListen()}
-                onAcmeHttpListenChange={setAcmeHttpListen}
-                acmeRenewBeforeDays={acmeRenewBeforeDays()}
-                onAcmeRenewBeforeDaysChange={setAcmeRenewBeforeDays}
-                acmeStatus={acmeStatus()}
-                issuingAcme={issuingAcme()}
-                acmeMessage={acmeMessage()}
-                acmeIsError={acmeIsError()}
-                onIssueAcme={() => void issueAcmeCertificate()}
-                configMessage={configMessage()}
-                configIsError={configIsError()}
-                onSave={saveConfig}
-                authEnabled={authEnabled()}
-                onAuthEnabledChange={setAuthEnabled}
-                authUsername={authUsername()}
-                onAuthUsernameChange={setAuthUsername}
-                authPassword={authPassword()}
-                onAuthPasswordChange={setAuthPassword}
-                authMessage={authMessage()}
-                authIsError={authIsError()}
-                onSaveAuth={saveAuth}
-                onExportBackup={exportBackup}
-                onImportBackup={importBackup}
-                backupMessage={backupMessage()}
-                backupIsError={backupIsError()}
-                backupBusy={backupBusy()}
-                configHistory={configHistory()}
-                rollbackBusy={rollbackBusy()}
-                onRefreshHistory={fetchConfigHistory}
-                onRollbackConfig={rollbackConfigSnapshot}
-                updateStatus={updateStatus()}
-                updateAction={updateAction()}
-                updateMessage={updateMessage()}
-                updateIsError={updateIsError()}
-                onCheckUpdate={checkUpdate}
-                onApplyUpdate={applyUpdate}
-                onRestartService={restartService}
-              />
-            </Show>
+              <Show when={tab() === "settings"}>
+                <SettingsView
+                  configData={configData()}
+                  upstreamsText={upstreamsText()}
+                  onUpstreamsChange={setUpstreamsText}
+                  bootstrapDnsText={bootstrapDnsText()}
+                  onBootstrapDnsChange={setBootstrapDnsText}
+                  upstreamStrategy={upstreamStrategy()}
+                  onUpstreamStrategyChange={setUpstreamStrategy}
+                  upstreamHealth={upstreamHealth()}
+                  probingUpstreams={probingUpstreams()}
+                  onProbeUpstreams={probeUpstreams}
+                  upstreamCapabilities={upstreamCapabilities()}
+                  probingCapabilities={probingCapabilities()}
+                  probeCapabilitiesError={probeCapabilitiesError()}
+                  onProbeCapabilities={probeUpstreamCapabilities}
+                  onReplaceUpstream={replaceUpstreamLine}
+                  blockMode={blockMode()}
+                  onBlockModeChange={setBlockMode}
+                  allowCidrsText={allowCidrsText()}
+                  onAllowCidrsChange={setAllowCidrsText}
+                  denyCidrsText={denyCidrsText()}
+                  onDenyCidrsChange={setDenyCidrsText}
+                  rateLimitQps={rateLimitQps()}
+                  onRateLimitChange={setRateLimitQps}
+                  cacheSize={cacheSize()}
+                  onCacheSizeChange={setCacheSize}
+                  upstreamTimeoutMs={upstreamTimeoutMs()}
+                  onUpstreamTimeoutChange={setUpstreamTimeoutMs}
+                  logRetentionHours={logRetentionHours()}
+                  onLogRetentionChange={setLogRetentionHours}
+                  logMaxDiskMb={logMaxDiskMb()}
+                  onLogMaxDiskMbChange={setLogMaxDiskMb}
+                  optimisticCache={optimisticCache()}
+                  onOptimisticCacheChange={setOptimisticCache}
+                  cacheMinTtlSecs={cacheMinTtlSecs()}
+                  onCacheMinTtlChange={setCacheMinTtlSecs}
+                  cacheMaxTtlSecs={cacheMaxTtlSecs()}
+                  onCacheMaxTtlChange={setCacheMaxTtlSecs}
+                  cachePrefetchEnabled={cachePrefetchEnabled()}
+                  onCachePrefetchChange={setCachePrefetchEnabled}
+                  cachePersistEnabled={cachePersistEnabled()}
+                  onCachePersistChange={setCachePersistEnabled}
+                  serveStaleEnabled={serveStaleEnabled()}
+                  onServeStaleChange={setServeStaleEnabled}
+                  splitDnsRules={splitDnsRules()}
+                  onSplitDnsChange={setSplitDnsRules}
+                  upstreamGroups={upstreamGroups()}
+                  onUpstreamGroupsChange={setUpstreamGroups}
+                  splitDnsMatchMode={splitDnsMatchMode()}
+                  onSplitDnsMatchModeChange={setSplitDnsMatchMode}
+                  splitDnsBeforeClientUpstreams={splitDnsBeforeClientUpstreams()}
+                  onSplitDnsBeforeClientUpstreamsChange={setSplitDnsBeforeClientUpstreams}
+                  splitDnsRefreshIntervalSecs={splitDnsRefreshIntervalSecs()}
+                  onSplitDnsRefreshIntervalSecsChange={setSplitDnsRefreshIntervalSecs}
+                  splitDnsStatuses={splitDnsStatuses()}
+                  refreshingSplitDns={refreshingSplitDns()}
+                  onRefreshSplitDns={refreshSplitDnsLists}
+                  cnameCloakingBlocking={cnameCloakingBlocking()}
+                  onCnameCloakingChange={setCnameCloakingBlocking}
+                  dohEnabled={dohEnabled()}
+                  onDohEnabledChange={setDohEnabled}
+                  allowPrivateSubscriptions={allowPrivateSubscriptions()}
+                  onAllowPrivateSubscriptionsChange={setAllowPrivateSubscriptions}
+                  ecsEnabled={ecsEnabled()}
+                  onEcsEnabledChange={setEcsEnabled}
+                  ecsCustomIp={ecsCustomIp()}
+                  onEcsCustomIpChange={setEcsCustomIp}
+                  ecsIpv4Prefix={ecsIpv4Prefix()}
+                  onEcsIpv4PrefixChange={setEcsIpv4Prefix}
+                  ecsIpv6Prefix={ecsIpv6Prefix()}
+                  onEcsIpv6PrefixChange={setEcsIpv6Prefix}
+                  dnssecEnabled={dnssecEnabled()}
+                  onDnssecEnabledChange={setDnssecEnabled}
+                  dnssecStrictClock={dnssecStrictClock()}
+                  onDnssecStrictClockChange={setDnssecStrictClock}
+                  dnssecAutoRollover={dnssecAutoRollover()}
+                  onDnssecAutoRolloverChange={setDnssecAutoRollover}
+                  dnssecTrustAnchorsText={dnssecTrustAnchorsText()}
+                  onDnssecTrustAnchorsChange={setDnssecTrustAnchorsText}
+                  dnssecNtas={dnssecNtas()}
+                  onDnssecNtasChange={setDnssecNtas}
+                  edeEnabled={edeEnabled()}
+                  onEdeEnabledChange={setEdeEnabled}
+                  dnsCookiesEnabled={dnsCookiesEnabled()}
+                  onDnsCookiesEnabledChange={setDnsCookiesEnabled}
+                  dnsCookiesRequireValid={dnsCookiesRequireValid()}
+                  onDnsCookiesRequireValidChange={setDnsCookiesRequireValid}
+                  maxUdpPayloadSize={maxUdpPayloadSize()}
+                  onMaxUdpPayloadSizeChange={setMaxUdpPayloadSize}
+                  rrlEnabled={rrlEnabled()}
+                  onRrlEnabledChange={setRrlEnabled}
+                  rrlResponsesPerSecond={rrlResponsesPerSecond()}
+                  onRrlResponsesPerSecondChange={setRrlResponsesPerSecond}
+                  rrlSlip={rrlSlip()}
+                  onRrlSlipChange={setRrlSlip}
+                  rrlWindowSecs={rrlWindowSecs()}
+                  onRrlWindowSecsChange={setRrlWindowSecs}
+                  hostsEnabled={hostsEnabled()}
+                  onHostsEnabledChange={setHostsEnabled}
+                  hostsPath={hostsPath()}
+                  onHostsPathChange={setHostsPath}
+                  dhcpLeasesEnabled={dhcpLeasesEnabled()}
+                  onDhcpLeasesEnabledChange={setDhcpLeasesEnabled}
+                  dhcpLeasesPath={dhcpLeasesPath()}
+                  onDhcpLeasesPathChange={setDhcpLeasesPath}
+                  dhcpLeasesForwardEnabled={dhcpLeasesForwardEnabled()}
+                  onDhcpLeasesForwardEnabledChange={setDhcpLeasesForwardEnabled}
+                  dhcpLeasesDomain={dhcpLeasesDomain()}
+                  onDhcpLeasesDomainChange={setDhcpLeasesDomain}
+                  mdnsEnabled={mdnsEnabled()}
+                  onMdnsEnabledChange={setMdnsEnabled}
+                  llmnrEnabled={llmnrEnabled()}
+                  onLlmnrEnabledChange={setLlmnrEnabled}
+                  sniClientIdHostnamesText={sniClientIdHostnamesText()}
+                  onSniClientIdHostnamesChange={setSniClientIdHostnamesText}
+                  privatePtrEnabled={privatePtrEnabled()}
+                  onPrivatePtrEnabledChange={setPrivatePtrEnabled}
+                  privatePtrUpstreamsText={privatePtrUpstreamsText()}
+                  onPrivatePtrUpstreamsChange={setPrivatePtrUpstreamsText}
+                  blockLocalDomains={blockLocalDomains()}
+                  onBlockLocalDomainsChange={setBlockLocalDomains}
+                  suppressLocalDomainLogs={suppressLocalDomainLogs()}
+                  onSuppressLocalDomainLogsChange={setSuppressLocalDomainLogs}
+                  ddrEnabled={ddrEnabled()}
+                  onDdrEnabledChange={setDdrEnabled}
+                  ddrHostname={ddrHostname()}
+                  onDdrHostnameChange={setDdrHostname}
+                  dnsRebindingProtection={dnsRebindingProtection()}
+                  onDnsRebindingProtectionChange={setDnsRebindingProtection}
+                  blockAnyQueries={blockAnyQueries()}
+                  onBlockAnyQueriesChange={setBlockAnyQueries}
+                  trustedProxiesText={trustedProxiesText()}
+                  onTrustedProxiesChange={setTrustedProxiesText}
+                  trustedForwardersText={trustedForwardersText()}
+                  onTrustedForwardersChange={setTrustedForwardersText}
+                  rdnsEnabled={rdnsEnabled()}
+                  onRdnsEnabledChange={setRdnsEnabled}
+                  safesearch={safesearch()}
+                  onSafesearchChange={setSafesearch}
+                  blockedServices={blockedServices()}
+                  onBlockedServicesChange={setBlockedServices}
+                  blockedServiceCatalog={blockedServiceCatalog()}
+                  recursive={recursive()}
+                  onRecursiveChange={setRecursive}
+                  dns64Enabled={dns64Enabled()}
+                  onDns64EnabledChange={setDns64Enabled}
+                  dns64PrefixesText={dns64PrefixesText()}
+                  onDns64PrefixesChange={setDns64PrefixesText}
+                  svcbStripEch={svcbStripEch()}
+                  onSvcbStripEchChange={setSvcbStripEch}
+                  svcbStripHints={svcbStripHints()}
+                  onSvcbStripHintsChange={setSvcbStripHints}
+                  cfCdnEnabled={cfCdnEnabled()}
+                  onCfCdnEnabledChange={setCfCdnEnabled}
+                  cfCdnIpv6Enabled={cfCdnIpv6Enabled()}
+                  onCfCdnIpv6EnabledChange={setCfCdnIpv6Enabled}
+                  cfCdnIntervalSecs={cfCdnIntervalSecs()}
+                  onCfCdnIntervalSecsChange={setCfCdnIntervalSecs}
+                  cfCdnTtlSecs={cfCdnTtlSecs()}
+                  onCfCdnTtlSecsChange={setCfCdnTtlSecs}
+                  cfCdnSpeedtestUrl={cfCdnSpeedtestUrl()}
+                  onCfCdnSpeedtestUrlChange={setCfCdnSpeedtestUrl}
+                  cfCdnExcludedDomainsText={cfCdnExcludedDomainsText()}
+                  onCfCdnExcludedDomainsChange={setCfCdnExcludedDomainsText}
+                  cfCdnConcurrency={cfCdnConcurrency()}
+                  onCfCdnConcurrencyChange={setCfCdnConcurrency}
+                  cfCdnTopN={cfCdnTopN()}
+                  onCfCdnTopNChange={setCfCdnTopN}
+                  cfCdnSamplesPerCidr={cfCdnSamplesPerCidr()}
+                  onCfCdnSamplesPerCidrChange={setCfCdnSamplesPerCidr}
+                  cfCdnCustomIpv4CidrsText={cfCdnCustomIpv4CidrsText()}
+                  onCfCdnCustomIpv4CidrsChange={setCfCdnCustomIpv4CidrsText}
+                  cfCdnCustomIpv6CidrsText={cfCdnCustomIpv6CidrsText()}
+                  onCfCdnCustomIpv6CidrsChange={setCfCdnCustomIpv6CidrsText}
+                  cfCdnStatus={cfCdnStatus()}
+                  onRunCfCdnSpeedtest={() => void runCfCdnSpeedtest()}
+                  storageProfile={storageProfile()}
+                  onStorageProfileChange={setStorageProfile}
+                  diskMinFreeMb={diskMinFreeMb()}
+                  onDiskMinFreeMbChange={setDiskMinFreeMb}
+                  tlsCertPath={tlsCertPath()}
+                  onTlsCertPathChange={setTlsCertPath}
+                  tlsKeyPath={tlsKeyPath()}
+                  onTlsKeyPathChange={setTlsKeyPath}
+                  tlsStatus={tlsStatus()}
+                  reloadingTls={reloadingTls()}
+                  tlsMessage={tlsMessage()}
+                  tlsIsError={tlsIsError()}
+                  onReloadTls={() => void reloadTls()}
+                  acmeEnabled={acmeEnabled()}
+                  onAcmeEnabledChange={setAcmeEnabled}
+                  acmeDomainsText={acmeDomainsText()}
+                  onAcmeDomainsChange={setAcmeDomainsText}
+                  acmeEmail={acmeEmail()}
+                  onAcmeEmailChange={setAcmeEmail}
+                  acmeDirectoryUrl={acmeDirectoryUrl()}
+                  onAcmeDirectoryUrlChange={setAcmeDirectoryUrl}
+                  acmeChallengeType={acmeChallengeType()}
+                  onAcmeChallengeTypeChange={setAcmeChallengeType}
+                  acmeHttpListen={acmeHttpListen()}
+                  onAcmeHttpListenChange={setAcmeHttpListen}
+                  acmeRenewBeforeDays={acmeRenewBeforeDays()}
+                  onAcmeRenewBeforeDaysChange={setAcmeRenewBeforeDays}
+                  acmeStatus={acmeStatus()}
+                  issuingAcme={issuingAcme()}
+                  acmeMessage={acmeMessage()}
+                  acmeIsError={acmeIsError()}
+                  onIssueAcme={() => void issueAcmeCertificate()}
+                  configMessage={configMessage()}
+                  configIsError={configIsError()}
+                  onSave={saveConfig}
+                  authEnabled={authEnabled()}
+                  onAuthEnabledChange={setAuthEnabled}
+                  authUsername={authUsername()}
+                  onAuthUsernameChange={setAuthUsername}
+                  authPassword={authPassword()}
+                  onAuthPasswordChange={setAuthPassword}
+                  authMessage={authMessage()}
+                  authIsError={authIsError()}
+                  onSaveAuth={saveAuth}
+                  onExportBackup={exportBackup}
+                  onImportBackup={importBackup}
+                  backupMessage={backupMessage()}
+                  backupIsError={backupIsError()}
+                  backupBusy={backupBusy()}
+                  configHistory={configHistory()}
+                  rollbackBusy={rollbackBusy()}
+                  onRefreshHistory={fetchConfigHistory}
+                  onRollbackConfig={rollbackConfigSnapshot}
+                  updateStatus={updateStatus()}
+                  updateAction={updateAction()}
+                  updateMessage={updateMessage()}
+                  updateIsError={updateIsError()}
+                  onCheckUpdate={checkUpdate}
+                  onApplyUpdate={applyUpdate}
+                  onRestartService={restartService}
+                />
+              </Show>
+            </Suspense>
           </main>
 
           <MobileNav tab={tab()} onSelectTab={handleSelectTab} />

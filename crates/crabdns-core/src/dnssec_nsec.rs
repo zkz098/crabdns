@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
-use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, NSEC, NSEC3, RRSIG};
+use hickory_proto::dnssec::Verifier;
+use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, DS, NSEC, NSEC3, RRSIG};
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 
@@ -418,4 +419,103 @@ fn decode_nsec3_owner_hash(owner: &Name) -> Option<[u8; 20]> {
         }
     }
     (idx == 20 && bits == 0).then_some(out)
+}
+
+pub(crate) fn extract_rrsigs(records: &[Record]) -> Vec<(&Record, &RRSIG)> {
+    records
+        .iter()
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(sig)) => Some((r, sig)),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn extract_dnskeys(records: &[Record], expected_name: &Name) -> Vec<DNSKEY> {
+    records
+        .iter()
+        .filter(|r| &r.name == expected_name)
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::DNSKEY(k)) => Some(k.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn extract_ds(records: &[Record], expected_name: &Name) -> Vec<DS> {
+    records
+        .iter()
+        .filter(|r| &r.name == expected_name)
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::DS(ds)) => Some(ds.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn verify_any_rrsig(
+    name: &Name,
+    dns_class: DNSClass,
+    all_records: &[Record],
+    covered_records: &[&Record],
+    keys: &[DNSKEY],
+    now_secs: u32,
+) -> bool {
+    if covered_records.is_empty() {
+        return false;
+    }
+    let covered_type = covered_records[0].record_type();
+    for (_, sig) in extract_rrsigs(all_records) {
+        if sig.input().type_covered == covered_type
+            && verify_rrset_with_keys(name, dns_class, sig, covered_records, keys, now_secs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn verify_rrset_with_keys(
+    name: &Name,
+    dns_class: DNSClass,
+    sig: &RRSIG,
+    covered_records: &[&Record],
+    keys: &[DNSKEY],
+    now_secs: u32,
+) -> bool {
+    let input = sig.input();
+    let inception = input.sig_inception.get();
+    let expiration = input.sig_expiration.get();
+    // RFC 4034 Section 3.1.5 / RFC 1982 serial number arithmetic (handles post-2038 wraparound).
+    let after_inception = now_secs.wrapping_sub(inception).cast_signed() >= 0;
+    let before_expiration = expiration.wrapping_sub(now_secs).cast_signed() >= 0;
+    if !after_inception || !before_expiration {
+        return false;
+    }
+    for key in keys {
+        let Ok(tag) = key.calculate_key_tag() else {
+            continue;
+        };
+        if tag != input.key_tag || key.algorithm() != input.algorithm {
+            continue;
+        }
+        if key
+            .verify_rrsig(name, dns_class, sig, covered_records.iter().copied())
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn strip_dnssec_records(msg: &mut Message) {
+    let keep = |r: &Record| {
+        !matches!(
+            r.record_type(),
+            RecordType::RRSIG | RecordType::NSEC | RecordType::NSEC3
+        )
+    };
+    msg.answers.retain(keep);
+    msg.authorities.retain(keep);
 }

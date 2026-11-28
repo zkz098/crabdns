@@ -4,11 +4,12 @@ High-performance, pure-Rust DNS ad-blocker and forwarding server (without DHCP),
 
 ## Tech Stack
 
-- **DNS Core**: `tokio` + `hickory-proto` + reversed-label Trie filter engine (`arc-swap` hot reload) + `moka` optimistic cache
-- **Upstreams**: UDP, TCP, DoT (`tokio-rustls`), DoH (`reqwest`)
-- **Storage**: `fjall` (pure-Rust LSM-tree) for async batched query logs, stats, and custom rules
-- **Web UI**: `axum` + `rust-embed` + **SolidJS** + **UnoCSS** + **RemixIcon**
-- **Quality & Testing**: `cargo-warden`, `cargo-nextest`, `cargo-fuzz`
+- **DNS Core**: `tokio` + `hickory-proto` + zero-allocation `wire_fast` path + reversed-label Trie filter engine (`arc-swap` hot reload) + `moka` optimistic cache + built-in recursive resolver (`recursor`)
+- **Listeners & Upstreams**: UDP, TCP, DoT (`tokio-rustls`), DoH (`reqwest` / `axum`), DoQ (`quinn`), DoH3 (`h3` / `quinn`), plus automatic ACME TLS certificate provisioning
+- **Routing, Security & Optimization**: Split DNS & upstream groups, DNSSEC validation, Response Rate Limiting (RRL), DNS Cookies (RFC 7873), DNS64, SafeSearch & Blocked Services, Client Profiles/Groups, and Cloudflare CDN IP optimization
+- **Storage**: `fjall` (pure-Rust LSM-tree) for async batched query logs, stats, persistent cache, and custom rules
+- **Web UI**: `axum` + `rust-embed` + **SolidJS** + **UnoCSS** + **RemixIcon** (with `ts-rs` generated types)
+- **Quality & Testing**: `cargo-warden`, `cargo-nextest`, `cargo-fuzz`, `criterion` benchmarks ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)), and `scripts/install.sh`
 
 ## Quick Start
 

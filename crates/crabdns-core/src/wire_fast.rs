@@ -7,7 +7,7 @@ const BLOCKED_EDE_TEXT: &[u8] = b"Blocked by filter rule";
 const DEFAULT_BLOCK_TTL_BYTES: [u8; 4] = 60_u32.to_be_bytes();
 
 /// Zero-allocation parsed view of a standard single-question DNS query packet.
-pub(crate) struct FastQuery {
+pub struct FastQuery {
     pub tx_id: u16,
     pub rd: bool,
     pub cd: bool,
@@ -23,7 +23,7 @@ pub(crate) struct FastQuery {
 impl FastQuery {
     /// Lowercase domain name without trailing dot (e.g. `"example.com"`).
     #[inline]
-    pub(crate) fn clean_domain(&self) -> &str {
+    pub fn clean_domain(&self) -> &str {
         let end = self.qname_len.saturating_sub(1);
         // SAFETY invariant: `parse_fast_query` only writes ASCII bytes into `qname_buf`.
         std::str::from_utf8(&self.qname_buf[..end]).unwrap_or("")
@@ -31,7 +31,7 @@ impl FastQuery {
 
     /// Lowercase domain name with trailing dot (e.g. `"example.com."`), matching `Message::to_utf8()`.
     #[inline]
-    pub(crate) fn qname_fqdn(&self) -> &str {
+    pub fn qname_fqdn(&self) -> &str {
         std::str::from_utf8(&self.qname_buf[..self.qname_len]).unwrap_or("")
     }
 }
@@ -39,7 +39,7 @@ impl FastQuery {
 /// Attempts to parse a standard single-question DNS query without heap allocation.
 /// Returns `None` if the packet is malformed, compressed, non-ASCII, non-standard,
 /// or contains non-trivial EDNS0 options (which fall back to the full parser).
-pub(crate) fn parse_fast_query(raw: &[u8]) -> Option<FastQuery> {
+pub fn parse_fast_query(raw: &[u8]) -> Option<FastQuery> {
     if raw.len() < 17 {
         return None;
     }

@@ -16,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+mod acme_http;
 mod doh3;
 mod doq;
 mod dot;
@@ -36,7 +37,6 @@ pub(crate) const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct ShutdownGuard(watch::Sender<bool>);
-
 impl Drop for ShutdownGuard {
     fn drop(&mut self) {
         let _ = self.0.send(true);
@@ -159,21 +159,9 @@ async fn join_with_timeout(mut handle: JoinHandle<()>, timeout: Duration) {
         let _ = handle.await;
     }
 }
-
 async fn join_opt_with_timeout(handle: Option<JoinHandle<()>>, timeout: Duration) {
     if let Some(h) = handle {
         join_with_timeout(h, timeout).await;
-    }
-}
-
-async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            break;
-        }
     }
 }
 
@@ -518,7 +506,7 @@ async fn start_web_and_tls(
                         limited_https.tap_io(|_| {}),
                         tls_app.into_make_service_with_connect_info::<SocketAddr>(),
                     )
-                    .with_graceful_shutdown(shutdown_signal(tls_shutdown))
+                    .with_graceful_shutdown(acme_http::shutdown_signal(tls_shutdown))
                     .await
                     {
                         tracing::error!(error = %err, "HTTPS web server error");
@@ -537,7 +525,7 @@ async fn start_web_and_tls(
             limited_web.tap_io(|_| {}),
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(shutdown_signal(web_shutdown))
+        .with_graceful_shutdown(acme_http::shutdown_signal(web_shutdown))
         .await
         {
             tracing::error!(error = %err, "web server error");

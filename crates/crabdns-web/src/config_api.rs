@@ -6,294 +6,16 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use crabdns_core::acl::parse_cidr_list;
 use crabdns_core::{
-    AccessController, AcmeChallengeType, BlockMode, BlockedServicesConfig, CfCdnConfig,
-    ClientRegistry, DdrConfig, DhcpLeaseTable, Dns64Config, DnssecNta, EcsConfig, HostsTable,
-    PrivatePtrRouter, RecursiveConfig, SafeSearchConfig, SplitDnsMatchMode, SplitDnsRule,
-    SplitUpstreamRouter, StorageProfile, UpstreamGroup, UpstreamGroupRegistry, UpstreamPool,
-    UpstreamStrategy,
+    AccessController, ClientRegistry, DdrConfig, DhcpLeaseTable, Dns64Config, EcsConfig,
+    HostsTable, PrivatePtrRouter, SplitDnsRule, SplitUpstreamRouter, UpstreamGroup,
+    UpstreamGroupRegistry, UpstreamPool, UpstreamStrategy,
     dnssec_anchors::{normalize_nta_entries, parse_trust_anchors},
 };
-use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 use crate::RouterState;
 use crate::acme_api::{AcmeConfigUpdates, apply_acme_updates};
 
-#[derive(Debug, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ConfigResponse {
-    pub listen_dns: String,
-    pub listen_web: String,
-    pub listen_web_tls: Option<String>,
-    pub listen_dot: Option<String>,
-    pub listen_doq: Option<String>,
-    pub listen_doh3: Option<String>,
-    pub sni_client_id_hostnames: Vec<String>,
-    pub tls_cert_path: Option<String>,
-    pub tls_key_path: Option<String>,
-    pub data_dir: String,
-    pub upstreams: Vec<String>,
-    pub bootstrap_dns: Vec<String>,
-    pub upstream_strategy: UpstreamStrategy,
-    #[ts(type = "number")]
-    pub cache_size: u64,
-    pub optimistic_cache: bool,
-    pub cache_min_ttl_secs: u32,
-    pub cache_max_ttl_secs: u32,
-    pub cache_prefetch_enabled: bool,
-    pub cache_persist_enabled: bool,
-    #[ts(type = "number")]
-    pub upstream_timeout_ms: u64,
-    #[ts(type = "number")]
-    pub log_retention_hours: u64,
-    #[ts(type = "number")]
-    pub log_max_disk_mb: u64,
-    pub block_mode: BlockMode,
-    pub allow_cidrs: Vec<String>,
-    pub deny_cidrs: Vec<String>,
-    pub rate_limit_qps: u32,
-    pub web_auth_enabled: bool,
-    pub web_username: String,
-    pub split_dns: Vec<SplitDnsRule>,
-    pub upstream_groups: Vec<UpstreamGroup>,
-    pub split_dns_match_mode: SplitDnsMatchMode,
-    pub split_dns_before_client_upstreams: bool,
-    #[ts(type = "number")]
-    pub split_dns_refresh_interval_secs: u64,
-    pub cname_cloaking_blocking: bool,
-    pub doh_enabled: bool,
-    pub allow_private_subscriptions: bool,
-    pub ecs_enabled: bool,
-    pub ecs_custom_ip: Option<String>,
-    pub ecs_ipv4_prefix: u8,
-    pub ecs_ipv6_prefix: u8,
-    pub dnssec_enabled: bool,
-    pub dnssec_trust_anchors: Vec<String>,
-    pub dnssec_ntas: Vec<DnssecNta>,
-    pub hosts_enabled: bool,
-    pub hosts_path: Option<String>,
-    pub dhcp_leases_enabled: bool,
-    pub dhcp_leases_path: Option<String>,
-    pub dhcp_leases_forward_enabled: bool,
-    pub dhcp_leases_domain: String,
-    pub mdns_enabled: bool,
-    pub llmnr_enabled: bool,
-    pub private_ptr_enabled: bool,
-    pub private_ptr_upstreams: Vec<String>,
-    pub block_local_domains: bool,
-    pub suppress_local_domain_logs: bool,
-    pub ddr_enabled: bool,
-    pub ddr_hostname: Option<String>,
-    pub dns_rebinding_protection: bool,
-    pub block_any_queries: bool,
-    pub trusted_proxies: Vec<String>,
-    pub trusted_forwarders: Vec<String>,
-    pub rdns_enabled: bool,
-    pub safesearch: SafeSearchConfig,
-    pub blocked_services: BlockedServicesConfig,
-    pub dns64_enabled: bool,
-    pub dns64_prefixes: Vec<String>,
-    pub svcb_strip_ech: bool,
-    pub svcb_strip_hints: bool,
-    pub ede_enabled: bool,
-    pub dns_cookies_enabled: bool,
-    pub dns_cookies_require_valid: bool,
-    pub max_udp_payload_size: u16,
-    pub rrl_enabled: bool,
-    pub rrl_responses_per_second: u32,
-    pub rrl_slip: u32,
-    #[ts(type = "number")]
-    pub rrl_window_secs: u64,
-    pub acme_enabled: bool,
-    pub acme_domains: Vec<String>,
-    pub acme_email: Option<String>,
-    pub acme_directory_url: String,
-    pub acme_challenge_type: AcmeChallengeType,
-    pub acme_http_listen: Option<String>,
-    pub acme_renew_before_days: u32,
-    pub cf_cdn: CfCdnConfig,
-    pub storage_profile: StorageProfile,
-    #[ts(type = "number")]
-    pub disk_min_free_mb: u64,
-    pub serve_stale_enabled: bool,
-    pub dnssec_strict_clock: bool,
-    pub dnssec_auto_rollover: bool,
-    pub recursive: RecursiveConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ConfigUpdatePayload {
-    pub upstreams: Vec<String>,
-    #[serde(default)]
-    pub bootstrap_dns: Option<Vec<String>>,
-    #[serde(default)]
-    pub upstream_strategy: Option<UpstreamStrategy>,
-    #[ts(type = "number")]
-    pub cache_size: u64,
-    pub optimistic_cache: bool,
-    #[serde(default)]
-    pub cache_min_ttl_secs: Option<u32>,
-    #[serde(default)]
-    pub cache_max_ttl_secs: Option<u32>,
-    #[serde(default)]
-    pub cache_prefetch_enabled: Option<bool>,
-    #[serde(default)]
-    pub cache_persist_enabled: Option<bool>,
-    #[ts(type = "number")]
-    pub upstream_timeout_ms: u64,
-    #[ts(type = "number")]
-    pub log_retention_hours: u64,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub log_max_disk_mb: Option<u64>,
-    #[serde(default)]
-    pub block_mode: Option<BlockMode>,
-    #[serde(default)]
-    pub allow_cidrs: Option<Vec<String>>,
-    #[serde(default)]
-    pub deny_cidrs: Option<Vec<String>>,
-    #[serde(default)]
-    pub rate_limit_qps: Option<u32>,
-    #[serde(default)]
-    pub split_dns: Option<Vec<SplitDnsRule>>,
-    #[serde(default)]
-    pub upstream_groups: Option<Vec<UpstreamGroup>>,
-    #[serde(default)]
-    pub split_dns_match_mode: Option<SplitDnsMatchMode>,
-    #[serde(default)]
-    pub split_dns_before_client_upstreams: Option<bool>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub split_dns_refresh_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub cname_cloaking_blocking: Option<bool>,
-    #[serde(default)]
-    pub doh_enabled: Option<bool>,
-    #[serde(default)]
-    pub allow_private_subscriptions: Option<bool>,
-    #[serde(default)]
-    pub ecs_enabled: Option<bool>,
-    #[serde(default)]
-    pub ecs_custom_ip: Option<String>,
-    #[serde(default)]
-    pub ecs_ipv4_prefix: Option<u8>,
-    #[serde(default)]
-    pub ecs_ipv6_prefix: Option<u8>,
-    #[serde(default)]
-    pub dnssec_enabled: Option<bool>,
-    #[serde(default)]
-    pub dnssec_trust_anchors: Option<Vec<String>>,
-    #[serde(default)]
-    pub dnssec_ntas: Option<Vec<DnssecNta>>,
-    #[serde(default)]
-    pub hosts_enabled: Option<bool>,
-    #[serde(default)]
-    pub hosts_path: Option<String>,
-    #[serde(default)]
-    pub dhcp_leases_enabled: Option<bool>,
-    #[serde(default)]
-    pub dhcp_leases_path: Option<String>,
-    #[serde(default)]
-    pub dhcp_leases_forward_enabled: Option<bool>,
-    #[serde(default)]
-    pub dhcp_leases_domain: Option<String>,
-    #[serde(default)]
-    pub mdns_enabled: Option<bool>,
-    #[serde(default)]
-    pub llmnr_enabled: Option<bool>,
-    #[serde(default)]
-    pub sni_client_id_hostnames: Option<Vec<String>>,
-    #[serde(default)]
-    pub private_ptr_enabled: Option<bool>,
-    #[serde(default)]
-    pub private_ptr_upstreams: Option<Vec<String>>,
-    #[serde(default)]
-    pub block_local_domains: Option<bool>,
-    #[serde(default)]
-    pub suppress_local_domain_logs: Option<bool>,
-    #[serde(default)]
-    pub ddr_enabled: Option<bool>,
-    #[serde(default)]
-    pub ddr_hostname: Option<String>,
-    #[serde(default)]
-    pub dns_rebinding_protection: Option<bool>,
-    #[serde(default)]
-    pub block_any_queries: Option<bool>,
-    #[serde(default)]
-    pub trusted_proxies: Option<Vec<String>>,
-    #[serde(default)]
-    pub trusted_forwarders: Option<Vec<String>>,
-    #[serde(default)]
-    pub tls_cert_path: Option<String>,
-    #[serde(default)]
-    pub tls_key_path: Option<String>,
-    #[serde(default)]
-    pub rdns_enabled: Option<bool>,
-    #[serde(default)]
-    pub safesearch: Option<SafeSearchConfig>,
-    #[serde(default)]
-    pub blocked_services: Option<BlockedServicesConfig>,
-    #[serde(default)]
-    pub dns64_enabled: Option<bool>,
-    #[serde(default)]
-    pub dns64_prefixes: Option<Vec<String>>,
-    #[serde(default)]
-    pub svcb_strip_ech: Option<bool>,
-    #[serde(default)]
-    pub svcb_strip_hints: Option<bool>,
-    #[serde(default)]
-    pub ede_enabled: Option<bool>,
-    #[serde(default)]
-    pub dns_cookies_enabled: Option<bool>,
-    #[serde(default)]
-    pub dns_cookies_require_valid: Option<bool>,
-    #[serde(default)]
-    pub max_udp_payload_size: Option<u16>,
-    #[serde(default)]
-    pub rrl_enabled: Option<bool>,
-    #[serde(default)]
-    pub rrl_responses_per_second: Option<u32>,
-    #[serde(default)]
-    pub rrl_slip: Option<u32>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub rrl_window_secs: Option<u64>,
-    #[serde(default)]
-    pub acme_enabled: Option<bool>,
-    #[serde(default)]
-    pub acme_domains: Option<Vec<String>>,
-    #[serde(default)]
-    pub acme_email: Option<String>,
-    #[serde(default)]
-    pub acme_directory_url: Option<String>,
-    #[serde(default)]
-    pub acme_challenge_type: Option<AcmeChallengeType>,
-    #[serde(default)]
-    pub acme_http_listen: Option<String>,
-    #[serde(default)]
-    pub acme_renew_before_days: Option<u32>,
-    #[serde(default)]
-    pub cf_cdn: Option<CfCdnConfig>,
-    #[serde(default)]
-    pub storage_profile: Option<StorageProfile>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub disk_min_free_mb: Option<u64>,
-    #[serde(default)]
-    pub serve_stale_enabled: Option<bool>,
-    #[serde(default)]
-    pub dnssec_strict_clock: Option<bool>,
-    #[serde(default)]
-    pub dnssec_auto_rollover: Option<bool>,
-    #[serde(default)]
-    pub recursive: Option<RecursiveConfig>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    pub confirm_timeout_secs: Option<u64>,
-}
+pub use crate::config_dto::{ConfigResponse, ConfigUpdatePayload};
 
 pub async fn get_config(State(state): State<RouterState>) -> Json<ConfigResponse> {
     let cfg = state.app.config.load();
@@ -636,48 +358,13 @@ pub async fn update_config(
     )
     .await?;
 
-    let hosts_table_opt = if hosts_enabled {
-        let resolved_hosts = hosts_path.as_deref().unwrap_or("/etc/hosts").to_string();
-        let path_for_log = resolved_hosts.clone();
-        match tokio::task::spawn_blocking(move || HostsTable::from_file(Path::new(&resolved_hosts)))
-            .await
-        {
-            Ok(Ok(table)) => Some(table),
-            Ok(Err(err)) => {
-                tracing::warn!(path = %path_for_log, error = %err, "failed to load hosts file");
-                None
-            }
-            Err(err) => {
-                tracing::warn!(path = %path_for_log, error = %err, "hosts load task panicked");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let dhcp_table_opt = if dhcp_leases_enabled {
-        let resolved_dhcp =
-            crabdns_core::resolve_dhcp_leases_path(dhcp_leases_path.as_deref()).to_string();
-        let path_for_log = resolved_dhcp.clone();
-        match tokio::task::spawn_blocking(move || {
-            DhcpLeaseTable::from_file(Path::new(&resolved_dhcp))
-        })
-        .await
-        {
-            Ok(Ok(table)) => Some(table),
-            Ok(Err(err)) => {
-                tracing::warn!(path = %path_for_log, error = %err, "failed to load DHCP leases file");
-                None
-            }
-            Err(err) => {
-                tracing::warn!(path = %path_for_log, error = %err, "DHCP leases load task panicked");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let (hosts_table_opt, dhcp_table_opt) = load_local_tables(
+        hosts_enabled,
+        hosts_path.as_deref(),
+        dhcp_leases_enabled,
+        dhcp_leases_path.as_deref(),
+    )
+    .await;
 
     let mut next = (*current).clone();
     next.upstreams = cleaned_upstreams;
@@ -788,126 +475,116 @@ pub async fn update_config(
     }
 
     // Phase 2: Persist config first, then atomically swap all runtime state.
-    let storage = Arc::clone(&state.app.storage);
-    let to_save = next.clone();
-    let prev_snapshot = current.clone();
-    let confirm_timeout_secs = payload.confirm_timeout_secs;
     let rollback_snapshot_id =
-        tokio::task::spawn_blocking(move || -> crabdns_storage::Result<Option<String>> {
-            let rollback_id = if confirm_timeout_secs.is_some() {
-                Some(
-                    storage
-                        .record_config_snapshot(&prev_snapshot, "pre_confirm")?
-                        .id,
-                )
-            } else {
-                if storage.list_config_history()?.is_empty() {
-                    let _ = storage.record_config_snapshot(&prev_snapshot, "initial");
-                }
-                None
-            };
-            storage.save_config(&to_save.runtime)?;
-            let _ = storage.record_config_snapshot(&to_save, "settings_update");
-            Ok(rollback_id)
-        })
-        .await
-        .map_err(internal_error)?
-        .map_err(internal_error)?;
+        persist_config_with_history(&state, &current, &next, payload.confirm_timeout_secs).await?;
 
-    let pipe = &state.app.pipeline;
-    pipe.swap_acl(next_acl);
-    pipe.swap_ecs(next_ecs);
-    pipe.swap_upstream(next_upstream);
-    pipe.swap_upstream_groups(next_upstream_groups);
-    pipe.set_split_dns_before_client_upstreams(split_dns_before_client_upstreams);
-    pipe.swap_split_dns(next_split_dns);
-    pipe.swap_private_ptr(next_private_ptr);
-    pipe.swap_clients(next_clients);
-    if let Some(table) = hosts_table_opt {
-        pipe.reload_hosts_table(table);
-    }
-    if let Some(dhcp_table) = dhcp_table_opt {
-        pipe.reload_dhcp_leases_table(dhcp_table);
-    }
-    pipe.set_block_mode(block_mode);
-    pipe.set_cname_cloaking(cname_cloaking_blocking);
-    pipe.set_dnssec_enabled(dnssec_enabled);
-    pipe.dnssec_validator()
-        .set_strict_clock(next.dnssec_strict_clock);
-    pipe.dnssec_validator()
-        .set_auto_rollover(next.dnssec_auto_rollover);
-    pipe.set_serve_stale_enabled(next.serve_stale_enabled);
-    let _ = pipe.reload_dnssec_anchors(&dnssec_trust_anchors, &dnssec_ntas);
-    pipe.set_hosts_enabled(hosts_enabled);
-    pipe.set_dhcp_leases_enabled(dhcp_leases_enabled);
-    pipe.set_dhcp_leases_forward(dhcp_leases_forward_enabled, dhcp_leases_domain);
-    pipe.set_mdns_enabled(mdns_enabled);
-    pipe.set_llmnr_enabled(llmnr_enabled);
-    pipe.set_dns_rebinding_protection(dns_rebinding_protection);
-    pipe.set_block_any_queries(block_any_queries);
-    pipe.set_block_local_domains(block_local_domains);
-    pipe.set_suppress_local_domain_logs(suppress_local_domain_logs);
-    pipe.set_rdns_enabled(rdns_enabled);
-    pipe.set_safesearch(safesearch);
-    pipe.set_blocked_services(blocked_services);
-    pipe.swap_recursor(next_recursor);
-    let _ = pipe.reload_dns64(dns64_enabled, &dns64_prefixes);
-    pipe.set_svcb_sanitization(svcb_strip_ech, svcb_strip_hints);
-    pipe.reload_cf_cdn(next.cf_cdn.clone());
-    pipe.set_ede_enabled(ede_enabled);
-    let _ = pipe.reload_trusted_forwarders(&next.trusted_forwarders);
-    pipe.set_dns_cookies(dns_cookies_enabled, dns_cookies_require_valid);
-    pipe.set_max_udp_payload_size(max_udp_payload_size);
-    pipe.set_rrl(crabdns_core::RrlConfig {
-        enabled: rrl_enabled,
-        responses_per_second: rrl_responses_per_second,
-        slip: rrl_slip,
-        window_secs: rrl_window_secs,
-    });
-    pipe.reload_ddr(DdrConfig {
-        enabled: ddr_enabled,
-        hostname: ddr_hostname,
-        dot_port: current.bootstrap.listen_dot.map(|a| a.port()),
-        doq_port: current.bootstrap.listen_doq.map(|a| a.port()),
-        doh_enabled,
-        doh_port: current
-            .bootstrap
-            .listen_web_tls
-            .map(|a| a.port())
-            .or(Some(current.bootstrap.listen_web.port())),
-    });
-
-    let split_dns_changed = current.split_dns != next.split_dns
-        || current.upstream_groups != next.upstream_groups
-        || current.split_dns_match_mode != next.split_dns_match_mode
-        || current.split_dns_before_client_upstreams != next.split_dns_before_client_upstreams;
-
-    let cache_changed = current.cache_size != payload.cache_size
-        || current.optimistic_cache != payload.optimistic_cache
-        || current.cache_min_ttl_secs != cache_min_ttl_secs
-        || current.cache_max_ttl_secs != cache_max_ttl_secs
-        || current.cache_prefetch_enabled != cache_prefetch_enabled;
-    if cache_changed {
-        state.app.pipeline.reload_cache_with_options(
-            payload.cache_size,
-            payload.optimistic_cache,
-            cache_min_ttl_secs,
-            cache_max_ttl_secs,
-            cache_prefetch_enabled,
-        );
-    } else if split_dns_changed {
-        state.app.pipeline.cache().flush();
-    }
+    apply_pipeline_and_cache_updates(
+        &state,
+        &current,
+        &next,
+        next_acl,
+        next_ecs,
+        next_upstream,
+        next_upstream_groups,
+        next_split_dns,
+        next_private_ptr,
+        next_clients,
+        next_recursor,
+        hosts_table_opt,
+        dhcp_table_opt,
+        payload.cache_size,
+        payload.optimistic_cache,
+    );
 
     crate::split_dns_sync::maybe_spawn_split_dns_sync(&state, &next);
     let response = ConfigResponse::from(&next);
     state.app.config.store(Arc::new(next));
-    if let (Some(timeout_secs), Some(snapshot_id)) = (confirm_timeout_secs, rollback_snapshot_id) {
+    if let (Some(timeout_secs), Some(snapshot_id)) =
+        (payload.confirm_timeout_secs, rollback_snapshot_id)
+    {
         state
             .config_confirm
             .schedule(state.clone(), snapshot_id, timeout_secs);
     }
     Ok(Json(response))
+}
+
+async fn persist_config_with_history(
+    state: &RouterState,
+    prev_snapshot: &Arc<crabdns_core::Config>,
+    next: &crabdns_core::Config,
+    confirm_timeout_secs: Option<u64>,
+) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
+    let storage = Arc::clone(&state.app.storage);
+    let to_save = next.clone();
+    let prev = Arc::clone(prev_snapshot);
+    tokio::task::spawn_blocking(move || -> crabdns_storage::Result<Option<String>> {
+        let rollback_id = if confirm_timeout_secs.is_some() {
+            Some(storage.record_config_snapshot(&prev, "pre_confirm")?.id)
+        } else {
+            if storage.list_config_history()?.is_empty() {
+                let _ = storage.record_config_snapshot(&prev, "initial");
+            }
+            None
+        };
+        storage.save_config(&to_save.runtime)?;
+        let _ = storage.record_config_snapshot(&to_save, "settings_update");
+        Ok(rollback_id)
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)
+}
+
+async fn load_local_tables(
+    hosts_enabled: bool,
+    hosts_path: Option<&str>,
+    dhcp_leases_enabled: bool,
+    dhcp_leases_path: Option<&str>,
+) -> (Option<HostsTable>, Option<DhcpLeaseTable>) {
+    let hosts_table_opt = if hosts_enabled {
+        let resolved_hosts = hosts_path.unwrap_or("/etc/hosts").to_string();
+        let path_for_log = resolved_hosts.clone();
+        match tokio::task::spawn_blocking(move || HostsTable::from_file(Path::new(&resolved_hosts)))
+            .await
+        {
+            Ok(Ok(table)) => Some(table),
+            Ok(Err(err)) => {
+                tracing::warn!(path = %path_for_log, error = %err, "failed to load hosts file");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(path = %path_for_log, error = %err, "hosts load task panicked");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let dhcp_table_opt = if dhcp_leases_enabled {
+        let resolved_dhcp = crabdns_core::resolve_dhcp_leases_path(dhcp_leases_path).to_string();
+        let path_for_log = resolved_dhcp.clone();
+        match tokio::task::spawn_blocking(move || {
+            DhcpLeaseTable::from_file(Path::new(&resolved_dhcp))
+        })
+        .await
+        {
+            Ok(Ok(table)) => Some(table),
+            Ok(Err(err)) => {
+                tracing::warn!(path = %path_for_log, error = %err, "failed to load DHCP leases file");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(path = %path_for_log, error = %err, "DHCP leases load task panicked");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    (hosts_table_opt, dhcp_table_opt)
 }
 
 async fn compile_clients_for_config(
@@ -937,4 +614,111 @@ async fn compile_clients_for_config(
         bootstrap_dns,
     )
     .map_err(|err| bad_request(err.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pipeline_and_cache_updates(
+    state: &RouterState,
+    current: &crabdns_core::Config,
+    next: &crabdns_core::Config,
+    next_acl: AccessController,
+    next_ecs: EcsConfig,
+    next_upstream: UpstreamPool,
+    next_upstream_groups: UpstreamGroupRegistry,
+    next_split_dns: SplitUpstreamRouter,
+    next_private_ptr: PrivatePtrRouter,
+    next_clients: ClientRegistry,
+    next_recursor: Option<Arc<crabdns_core::BuiltinRecursor>>,
+    hosts_table_opt: Option<HostsTable>,
+    dhcp_table_opt: Option<DhcpLeaseTable>,
+    cache_size: u64,
+    optimistic_cache: bool,
+) {
+    let pipe = &state.app.pipeline;
+    pipe.swap_acl(next_acl);
+    pipe.swap_ecs(next_ecs);
+    pipe.swap_upstream(next_upstream);
+    pipe.swap_upstream_groups(next_upstream_groups);
+    pipe.set_split_dns_before_client_upstreams(next.split_dns_before_client_upstreams);
+    pipe.swap_split_dns(next_split_dns);
+    pipe.swap_private_ptr(next_private_ptr);
+    pipe.swap_clients(next_clients);
+    if let Some(table) = hosts_table_opt {
+        pipe.reload_hosts_table(table);
+    }
+    if let Some(dhcp_table) = dhcp_table_opt {
+        pipe.reload_dhcp_leases_table(dhcp_table);
+    }
+    pipe.set_block_mode(next.block_mode);
+    pipe.set_cname_cloaking(next.cname_cloaking_blocking);
+    pipe.set_dnssec_enabled(next.dnssec_enabled);
+    pipe.dnssec_validator()
+        .set_strict_clock(next.dnssec_strict_clock);
+    pipe.dnssec_validator()
+        .set_auto_rollover(next.dnssec_auto_rollover);
+    pipe.set_serve_stale_enabled(next.serve_stale_enabled);
+    let _ = pipe.reload_dnssec_anchors(&next.dnssec_trust_anchors, &next.dnssec_ntas);
+    pipe.set_hosts_enabled(next.hosts_enabled);
+    pipe.set_dhcp_leases_enabled(next.dhcp_leases_enabled);
+    pipe.set_dhcp_leases_forward(
+        next.dhcp_leases_forward_enabled,
+        next.dhcp_leases_domain.clone(),
+    );
+    pipe.set_mdns_enabled(next.mdns_enabled);
+    pipe.set_llmnr_enabled(next.llmnr_enabled);
+    pipe.set_dns_rebinding_protection(next.dns_rebinding_protection);
+    pipe.set_block_any_queries(next.block_any_queries);
+    pipe.set_block_local_domains(next.block_local_domains);
+    pipe.set_suppress_local_domain_logs(next.suppress_local_domain_logs);
+    pipe.set_rdns_enabled(next.rdns_enabled);
+    pipe.set_safesearch(next.safesearch.clone());
+    pipe.set_blocked_services(next.blocked_services.clone());
+    pipe.swap_recursor(next_recursor);
+    let _ = pipe.reload_dns64(next.dns64_enabled, &next.dns64_prefixes);
+    pipe.set_svcb_sanitization(next.svcb_strip_ech, next.svcb_strip_hints);
+    pipe.reload_cf_cdn(next.cf_cdn.clone());
+    pipe.set_ede_enabled(next.ede_enabled);
+    let _ = pipe.reload_trusted_forwarders(&next.trusted_forwarders);
+    pipe.set_dns_cookies(next.dns_cookies_enabled, next.dns_cookies_require_valid);
+    pipe.set_max_udp_payload_size(next.max_udp_payload_size);
+    pipe.set_rrl(crabdns_core::RrlConfig {
+        enabled: next.rrl_enabled,
+        responses_per_second: next.rrl_responses_per_second,
+        slip: next.rrl_slip,
+        window_secs: next.rrl_window_secs,
+    });
+    pipe.reload_ddr(DdrConfig {
+        enabled: next.ddr_enabled,
+        hostname: next.ddr_hostname.clone(),
+        dot_port: current.bootstrap.listen_dot.map(|a| a.port()),
+        doq_port: current.bootstrap.listen_doq.map(|a| a.port()),
+        doh_enabled: next.doh_enabled,
+        doh_port: current
+            .bootstrap
+            .listen_web_tls
+            .map(|a| a.port())
+            .or(Some(current.bootstrap.listen_web.port())),
+    });
+
+    let split_dns_changed = current.split_dns != next.split_dns
+        || current.upstream_groups != next.upstream_groups
+        || current.split_dns_match_mode != next.split_dns_match_mode
+        || current.split_dns_before_client_upstreams != next.split_dns_before_client_upstreams;
+
+    let cache_changed = current.cache_size != cache_size
+        || current.optimistic_cache != optimistic_cache
+        || current.cache_min_ttl_secs != next.cache_min_ttl_secs
+        || current.cache_max_ttl_secs != next.cache_max_ttl_secs
+        || current.cache_prefetch_enabled != next.cache_prefetch_enabled;
+    if cache_changed {
+        state.app.pipeline.reload_cache_with_options(
+            cache_size,
+            optimistic_cache,
+            next.cache_min_ttl_secs,
+            next.cache_max_ttl_secs,
+            next.cache_prefetch_enabled,
+        );
+    } else if split_dns_changed {
+        state.app.pipeline.cache().flush();
+    }
 }

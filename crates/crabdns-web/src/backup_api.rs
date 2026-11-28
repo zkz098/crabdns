@@ -18,6 +18,7 @@ use ts_rs::TS;
 
 use crate::RouterState;
 use crate::config_api::{ConfigResponse, ConfigUpdatePayload};
+use crate::config_helpers::config_to_update_payload;
 use crate::subscriptions::{
     ApiError, rebuild_filter_engine_async, validate_subscription_url_with_policy,
 };
@@ -85,93 +86,6 @@ fn merge_opt_path(incoming: Option<String>, existing: Option<&Path>) -> Option<P
             (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
         }
         None => existing.map(Path::to_path_buf),
-    }
-}
-
-fn config_to_update_payload(cfg: &Config) -> ConfigUpdatePayload {
-    ConfigUpdatePayload {
-        upstreams: cfg.upstreams.clone(),
-        bootstrap_dns: Some(cfg.bootstrap_dns.clone()),
-        upstream_strategy: Some(cfg.upstream_strategy),
-        cache_size: cfg.cache_size,
-        optimistic_cache: cfg.optimistic_cache,
-        cache_min_ttl_secs: Some(cfg.cache_min_ttl_secs),
-        cache_max_ttl_secs: Some(cfg.cache_max_ttl_secs),
-        cache_prefetch_enabled: Some(cfg.cache_prefetch_enabled),
-        cache_persist_enabled: Some(cfg.cache_persist_enabled),
-        upstream_timeout_ms: cfg.upstream_timeout_ms,
-        log_retention_hours: cfg.log_retention_hours,
-        log_max_disk_mb: Some(cfg.log_max_disk_mb),
-        block_mode: Some(cfg.block_mode),
-        allow_cidrs: Some(cfg.allow_cidrs.clone()),
-        deny_cidrs: Some(cfg.deny_cidrs.clone()),
-        rate_limit_qps: Some(cfg.rate_limit_qps),
-        split_dns: Some(cfg.split_dns.clone()),
-        upstream_groups: Some(cfg.upstream_groups.clone()),
-        split_dns_match_mode: Some(cfg.split_dns_match_mode),
-        split_dns_before_client_upstreams: Some(cfg.split_dns_before_client_upstreams),
-        split_dns_refresh_interval_secs: Some(cfg.split_dns_refresh_interval_secs),
-        cname_cloaking_blocking: Some(cfg.cname_cloaking_blocking),
-        doh_enabled: Some(cfg.doh_enabled),
-        allow_private_subscriptions: Some(cfg.allow_private_subscriptions),
-        ecs_enabled: Some(cfg.ecs_enabled),
-        ecs_custom_ip: cfg.ecs_custom_ip.clone(),
-        ecs_ipv4_prefix: Some(cfg.ecs_ipv4_prefix),
-        ecs_ipv6_prefix: Some(cfg.ecs_ipv6_prefix),
-        dnssec_enabled: Some(cfg.dnssec_enabled),
-        dnssec_trust_anchors: Some(cfg.dnssec_trust_anchors.clone()),
-        dnssec_ntas: Some(cfg.dnssec_ntas.clone()),
-        hosts_enabled: Some(cfg.hosts_enabled),
-        hosts_path: cfg.hosts_path.clone(),
-        dhcp_leases_enabled: Some(cfg.dhcp_leases_enabled),
-        dhcp_leases_path: cfg.dhcp_leases_path.clone(),
-        dhcp_leases_forward_enabled: Some(cfg.dhcp_leases_forward_enabled),
-        dhcp_leases_domain: Some(cfg.dhcp_leases_domain.clone()),
-        mdns_enabled: Some(cfg.mdns_enabled),
-        llmnr_enabled: Some(cfg.llmnr_enabled),
-        sni_client_id_hostnames: Some(cfg.sni_client_id_hostnames.clone()),
-        private_ptr_enabled: Some(cfg.private_ptr_enabled),
-        private_ptr_upstreams: Some(cfg.private_ptr_upstreams.clone()),
-        block_local_domains: Some(cfg.block_local_domains),
-        suppress_local_domain_logs: Some(cfg.suppress_local_domain_logs),
-        ddr_enabled: Some(cfg.ddr_enabled),
-        ddr_hostname: cfg.ddr_hostname.clone(),
-        dns_rebinding_protection: Some(cfg.dns_rebinding_protection),
-        block_any_queries: Some(cfg.block_any_queries),
-        trusted_proxies: Some(cfg.trusted_proxies.clone()),
-        trusted_forwarders: Some(cfg.trusted_forwarders.clone()),
-        tls_cert_path: cfg.tls_cert_path.as_ref().map(|p| p.display().to_string()),
-        tls_key_path: cfg.tls_key_path.as_ref().map(|p| p.display().to_string()),
-        rdns_enabled: Some(cfg.rdns_enabled),
-        safesearch: Some(cfg.safesearch.clone()),
-        blocked_services: Some(cfg.blocked_services.clone()),
-        dns64_enabled: Some(cfg.dns64_enabled),
-        dns64_prefixes: Some(cfg.dns64_prefixes.clone()),
-        svcb_strip_ech: Some(cfg.svcb_strip_ech),
-        svcb_strip_hints: Some(cfg.svcb_strip_hints),
-        ede_enabled: Some(cfg.ede_enabled),
-        dns_cookies_enabled: Some(cfg.dns_cookies_enabled),
-        dns_cookies_require_valid: Some(cfg.dns_cookies_require_valid),
-        max_udp_payload_size: Some(cfg.max_udp_payload_size),
-        rrl_enabled: Some(cfg.rrl_enabled),
-        rrl_responses_per_second: Some(cfg.rrl_responses_per_second),
-        rrl_slip: Some(cfg.rrl_slip),
-        rrl_window_secs: Some(cfg.rrl_window_secs),
-        acme_enabled: Some(cfg.acme_enabled),
-        acme_domains: Some(cfg.acme_domains.clone()),
-        acme_email: cfg.acme_email.clone(),
-        acme_directory_url: Some(cfg.acme_directory_url.clone()),
-        acme_challenge_type: Some(cfg.acme_challenge_type),
-        acme_http_listen: cfg.acme_http_listen.map(|a| a.to_string()),
-        acme_renew_before_days: Some(cfg.acme_renew_before_days),
-        cf_cdn: Some(cfg.cf_cdn.clone()),
-        storage_profile: Some(cfg.storage_profile),
-        disk_min_free_mb: Some(cfg.disk_min_free_mb),
-        serve_stale_enabled: Some(cfg.serve_stale_enabled),
-        dnssec_strict_clock: Some(cfg.dnssec_strict_clock),
-        dnssec_auto_rollover: Some(cfg.dnssec_auto_rollover),
-        recursive: Some(cfg.recursive.clone()),
-        confirm_timeout_secs: None,
     }
 }
 
@@ -407,8 +321,13 @@ fn merge_config_payload(current: &Config, mut payload: ConfigUpdatePayload) -> A
     Ok(next)
 }
 
-#[allow(clippy::too_many_lines)]
 fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpdatePayload) {
+    apply_core_and_lan_flags(next, current, &payload);
+    apply_security_and_dns_flags(next, current, &payload);
+    apply_acme_and_storage_flags(next, current, payload);
+}
+
+fn apply_core_and_lan_flags(next: &mut Config, current: &Config, payload: &ConfigUpdatePayload) {
     next.cname_cloaking_blocking = payload
         .cname_cloaking_blocking
         .unwrap_or(current.cname_cloaking_blocking);
@@ -417,7 +336,10 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
         .allow_private_subscriptions
         .unwrap_or(current.allow_private_subscriptions);
     next.ecs_enabled = payload.ecs_enabled.unwrap_or(current.ecs_enabled);
-    next.ecs_custom_ip = merge_opt_string(payload.ecs_custom_ip, current.ecs_custom_ip.as_deref());
+    next.ecs_custom_ip = merge_opt_string(
+        payload.ecs_custom_ip.clone(),
+        current.ecs_custom_ip.as_deref(),
+    );
     next.ecs_ipv4_prefix = payload.ecs_ipv4_prefix.unwrap_or(current.ecs_ipv4_prefix);
     next.ecs_ipv6_prefix = payload.ecs_ipv6_prefix.unwrap_or(current.ecs_ipv6_prefix);
     next.dnssec_enabled = payload.dnssec_enabled.unwrap_or(current.dnssec_enabled);
@@ -426,25 +348,25 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
     {
         next.log_max_disk_mb = mb;
     }
-    if let Some(anchors) = payload.dnssec_trust_anchors {
-        next.dnssec_trust_anchors = clean_string_list(anchors);
+    if let Some(ref anchors) = payload.dnssec_trust_anchors {
+        next.dnssec_trust_anchors = clean_string_list(anchors.clone());
     }
-    if let Some(ntas) = payload.dnssec_ntas {
-        next.dnssec_ntas = ntas;
+    if let Some(ref ntas) = payload.dnssec_ntas {
+        next.dnssec_ntas.clone_from(ntas);
     }
     next.hosts_enabled = payload.hosts_enabled.unwrap_or(current.hosts_enabled);
-    next.hosts_path = merge_opt_string(payload.hosts_path, current.hosts_path.as_deref());
+    next.hosts_path = merge_opt_string(payload.hosts_path.clone(), current.hosts_path.as_deref());
     next.dhcp_leases_enabled = payload
         .dhcp_leases_enabled
         .unwrap_or(current.dhcp_leases_enabled);
     next.dhcp_leases_path = merge_opt_string(
-        payload.dhcp_leases_path,
+        payload.dhcp_leases_path.clone(),
         current.dhcp_leases_path.as_deref(),
     );
     next.dhcp_leases_forward_enabled = payload
         .dhcp_leases_forward_enabled
         .unwrap_or(current.dhcp_leases_forward_enabled);
-    if let Some(domain) = payload.dhcp_leases_domain {
+    if let Some(ref domain) = payload.dhcp_leases_domain {
         let trimmed = domain.trim().trim_matches('.').to_ascii_lowercase();
         next.dhcp_leases_domain = if trimmed.is_empty() {
             "lan".to_string()
@@ -454,8 +376,8 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
     }
     next.mdns_enabled = payload.mdns_enabled.unwrap_or(current.mdns_enabled);
     next.llmnr_enabled = payload.llmnr_enabled.unwrap_or(current.llmnr_enabled);
-    if let Some(v) = payload.sni_client_id_hostnames {
-        next.sni_client_id_hostnames = clean_string_list(v);
+    if let Some(ref v) = payload.sni_client_id_hostnames {
+        next.sni_client_id_hostnames = clean_string_list(v.clone());
     }
     next.private_ptr_enabled = payload
         .private_ptr_enabled
@@ -466,35 +388,51 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
     next.suppress_local_domain_logs = payload
         .suppress_local_domain_logs
         .unwrap_or(current.suppress_local_domain_logs);
-    if let Some(v) = payload.private_ptr_upstreams {
-        next.private_ptr_upstreams = clean_string_list(v);
+    if let Some(ref v) = payload.private_ptr_upstreams {
+        next.private_ptr_upstreams = clean_string_list(v.clone());
     }
+}
+
+fn apply_security_and_dns_flags(
+    next: &mut Config,
+    current: &Config,
+    payload: &ConfigUpdatePayload,
+) {
     next.ddr_enabled = payload.ddr_enabled.unwrap_or(current.ddr_enabled);
-    next.ddr_hostname = merge_opt_string(payload.ddr_hostname, current.ddr_hostname.as_deref());
+    next.ddr_hostname = merge_opt_string(
+        payload.ddr_hostname.clone(),
+        current.ddr_hostname.as_deref(),
+    );
     next.dns_rebinding_protection = payload
         .dns_rebinding_protection
         .unwrap_or(current.dns_rebinding_protection);
     next.block_any_queries = payload
         .block_any_queries
         .unwrap_or(current.block_any_queries);
-    if let Some(v) = payload.trusted_proxies {
-        next.trusted_proxies = clean_string_list(v);
+    if let Some(ref v) = payload.trusted_proxies {
+        next.trusted_proxies = clean_string_list(v.clone());
     }
-    if let Some(v) = payload.trusted_forwarders {
-        next.trusted_forwarders = clean_string_list(v);
+    if let Some(ref v) = payload.trusted_forwarders {
+        next.trusted_forwarders = clean_string_list(v.clone());
     }
-    next.tls_cert_path = merge_opt_path(payload.tls_cert_path, current.tls_cert_path.as_deref());
-    next.tls_key_path = merge_opt_path(payload.tls_key_path, current.tls_key_path.as_deref());
+    next.tls_cert_path = merge_opt_path(
+        payload.tls_cert_path.clone(),
+        current.tls_cert_path.as_deref(),
+    );
+    next.tls_key_path = merge_opt_path(
+        payload.tls_key_path.clone(),
+        current.tls_key_path.as_deref(),
+    );
     next.rdns_enabled = payload.rdns_enabled.unwrap_or(current.rdns_enabled);
-    if let Some(safesearch) = payload.safesearch {
-        next.safesearch = safesearch;
+    if let Some(ref safesearch) = payload.safesearch {
+        next.safesearch = safesearch.clone();
     }
-    if let Some(blocked_services) = payload.blocked_services {
-        next.blocked_services = blocked_services;
+    if let Some(ref blocked_services) = payload.blocked_services {
+        next.blocked_services = blocked_services.clone();
     }
     next.dns64_enabled = payload.dns64_enabled.unwrap_or(current.dns64_enabled);
-    if let Some(prefixes) = payload.dns64_prefixes {
-        next.dns64_prefixes = clean_string_list(prefixes);
+    if let Some(ref prefixes) = payload.dns64_prefixes {
+        next.dns64_prefixes = clean_string_list(prefixes.clone());
     }
     next.svcb_strip_ech = payload.svcb_strip_ech.unwrap_or(current.svcb_strip_ech);
     next.svcb_strip_hints = payload.svcb_strip_hints.unwrap_or(current.svcb_strip_hints);
@@ -515,6 +453,9 @@ fn apply_optional_flags(next: &mut Config, current: &Config, payload: ConfigUpda
         .unwrap_or(current.rrl_responses_per_second);
     next.rrl_slip = payload.rrl_slip.unwrap_or(current.rrl_slip);
     next.rrl_window_secs = payload.rrl_window_secs.unwrap_or(current.rrl_window_secs);
+}
+
+fn apply_acme_and_storage_flags(next: &mut Config, current: &Config, payload: ConfigUpdatePayload) {
     next.acme_enabled = payload.acme_enabled.unwrap_or(current.acme_enabled);
     if let Some(domains) = payload.acme_domains {
         next.acme_domains = clean_string_list(domains);

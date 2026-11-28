@@ -26,6 +26,7 @@ pub mod auth;
 pub mod backup_api;
 pub mod clients_api;
 pub mod config_api;
+mod config_dto;
 mod config_helpers;
 pub mod config_history_api;
 pub mod controls;
@@ -36,9 +37,11 @@ pub mod proxy;
 pub mod rewrites_api;
 pub mod setup_api;
 pub mod split_dns_sync;
+mod ssrf;
 pub mod subscriptions;
 pub mod tls_api;
 pub mod update_api;
+mod update_manager;
 pub mod ws;
 
 #[derive(Embed)]

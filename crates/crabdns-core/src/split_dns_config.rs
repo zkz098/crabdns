@@ -13,15 +13,7 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum UpstreamStrategy {
-    #[default]
-    Failover,
-    Parallel,
-    LeastLatency,
-}
+pub use crate::config_types::UpstreamStrategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
 #[serde(rename_all = "snake_case")]

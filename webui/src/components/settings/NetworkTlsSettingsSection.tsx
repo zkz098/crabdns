@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { t } from "../../i18n";
 import type { AcmeChallengeType } from "../../types/AcmeChallengeType";
+import { numOrFallback } from "../../utils/num";
 import { InfoTooltip } from "../InfoTooltip";
 import { SelectMenu, type SelectOption } from "../SelectMenu";
 import {
@@ -288,7 +289,7 @@ export function NetworkTlsSettingsSection(props: SettingsViewProps) {
                   max={89}
                   value={props.acmeRenewBeforeDays}
                   onInput={(e) =>
-                    props.onAcmeRenewBeforeDaysChange(Number(e.currentTarget.value) || 30)
+                    props.onAcmeRenewBeforeDaysChange(numOrFallback(e.currentTarget.value, 30))
                   }
                   class="w-full h-9 bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] rounded-lg px-3 font-mono text-xs text-[#171717] dark:text-[#ededed] outline-none"
                 />

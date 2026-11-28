@@ -36,6 +36,13 @@ pub struct UpstreamGroupRegistry {
     order: Vec<String>,
 }
 
+struct ExpandedSpecs<'a> {
+    upstreams: Vec<String>,
+    fallback_groups: Vec<String>,
+    base_policy: Option<&'a CompiledUpstreamPolicy>,
+    proxy_url: Option<String>,
+}
+
 impl UpstreamGroupRegistry {
     pub fn empty() -> Self {
         Self::default()
@@ -135,55 +142,46 @@ impl UpstreamGroupRegistry {
         self.get(name)
     }
 
-    pub fn resolve_specs_pool(
+    fn resolve_single_group_pool(
         &self,
-        specs: &[String],
+        raw_name: &str,
         policy: &CompiledUpstreamPolicy,
         default_timeout_ms: u64,
         default_strategy: UpstreamStrategy,
         bootstrap_dns: &[String],
     ) -> Result<ResolvedSpecsPool> {
-        if specs.is_empty() {
-            return Err(CoreError::Config(
-                "at least one upstream DNS server or @group is required".to_string(),
-            ));
-        }
+        let group = self.get(raw_name).ok_or_else(|| {
+            CoreError::Config(format!("unknown upstream group '@{}'", raw_name.trim()))
+        })?;
+        let merged_policy = policy.merge_over(&group.policy);
+        let can_share_pool =
+            policy.upstream_strategy.is_none() && policy.upstream_timeout_ms.is_none();
+        let pool = if can_share_pool {
+            Arc::clone(&group.pool)
+        } else {
+            let effective_timeout = merged_policy
+                .upstream_timeout_ms
+                .unwrap_or(default_timeout_ms);
+            let effective_strategy = merged_policy.upstream_strategy.unwrap_or(default_strategy);
+            Arc::new(UpstreamPool::new_with_options(
+                &group.raw_upstreams,
+                effective_timeout,
+                effective_strategy,
+                bootstrap_dns,
+                group.proxy_url.as_deref(),
+            )?)
+        };
+        let fp = hash_pool_and_policy(&pool, Some(&group.name), &merged_policy);
+        Ok(ResolvedSpecsPool {
+            pool,
+            policy: Arc::new(merged_policy),
+            fallback_groups: group.fallback_groups.clone(),
+            is_local: group.is_local,
+            fingerprint: fp,
+        })
+    }
 
-        if specs.len() == 1
-            && let Some(raw_name) = specs[0].trim().strip_prefix('@')
-        {
-            let group = self.get(raw_name).ok_or_else(|| {
-                CoreError::Config(format!("unknown upstream group '@{}'", raw_name.trim()))
-            })?;
-            let merged_policy = policy.merge_over(&group.policy);
-            let can_share_pool =
-                policy.upstream_strategy.is_none() && policy.upstream_timeout_ms.is_none();
-            let pool = if can_share_pool {
-                Arc::clone(&group.pool)
-            } else {
-                let effective_timeout = merged_policy
-                    .upstream_timeout_ms
-                    .unwrap_or(default_timeout_ms);
-                let effective_strategy =
-                    merged_policy.upstream_strategy.unwrap_or(default_strategy);
-                Arc::new(UpstreamPool::new_with_options(
-                    &group.raw_upstreams,
-                    effective_timeout,
-                    effective_strategy,
-                    bootstrap_dns,
-                    group.proxy_url.as_deref(),
-                )?)
-            };
-            let fp = hash_pool_and_policy(&pool, Some(&group.name), &merged_policy);
-            return Ok(ResolvedSpecsPool {
-                pool,
-                policy: Arc::new(merged_policy),
-                fallback_groups: group.fallback_groups.clone(),
-                is_local: group.is_local,
-                fingerprint: fp,
-            });
-        }
-
+    fn expand_specs_list<'a>(&'a self, specs: &[String]) -> Result<ExpandedSpecs<'a>> {
         let mut expanded = Vec::with_capacity(specs.len());
         let mut fallback_groups = Vec::new();
         let mut base_policy: Option<&CompiledUpstreamPolicy> = None;
@@ -219,6 +217,46 @@ impl UpstreamGroupRegistry {
                 expanded.push(trimmed.to_string());
             }
         }
+        Ok(ExpandedSpecs {
+            upstreams: expanded,
+            fallback_groups,
+            base_policy,
+            proxy_url,
+        })
+    }
+
+    pub fn resolve_specs_pool(
+        &self,
+        specs: &[String],
+        policy: &CompiledUpstreamPolicy,
+        default_timeout_ms: u64,
+        default_strategy: UpstreamStrategy,
+        bootstrap_dns: &[String],
+    ) -> Result<ResolvedSpecsPool> {
+        if specs.is_empty() {
+            return Err(CoreError::Config(
+                "at least one upstream DNS server or @group is required".to_string(),
+            ));
+        }
+
+        if specs.len() == 1
+            && let Some(raw_name) = specs[0].trim().strip_prefix('@')
+        {
+            return self.resolve_single_group_pool(
+                raw_name,
+                policy,
+                default_timeout_ms,
+                default_strategy,
+                bootstrap_dns,
+            );
+        }
+
+        let ExpandedSpecs {
+            upstreams: expanded,
+            fallback_groups,
+            base_policy,
+            proxy_url,
+        } = self.expand_specs_list(specs)?;
 
         let merged_policy = match base_policy {
             Some(base) => policy.merge_over(base),

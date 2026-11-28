@@ -174,3 +174,26 @@ pub struct PipelineRuntimeMetrics {
     pub filter_reloads: u64,
     pub filter_last_reload_ms: u64,
 }
+
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct PolicyFlags {
+    pub blocking_disabled: bool,
+    pub explicitly_allowed: bool,
+    pub cname_cloaking_on: bool,
+    pub block_mode: crate::config_types::BlockMode,
+    pub dnssec_on: bool,
+    pub client_wants_do: bool,
+    pub client_cd: bool,
+    pub dns_rebinding_on: bool,
+    pub dns64_on: bool,
+    pub svcb_strip_ech: bool,
+    pub svcb_strip_hints: bool,
+    pub cf_cdn_on: bool,
+    pub disable_ipv6: bool,
+}
+
+pub(crate) enum ExchangeError {
+    DnssecBogus(String),
+    UpstreamFailed(String),
+}

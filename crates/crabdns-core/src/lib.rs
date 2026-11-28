@@ -2,9 +2,11 @@ pub mod acl;
 pub mod blocked_services;
 pub mod cache;
 pub mod cf_cdn;
+mod cf_cdn_probe;
 pub mod clients;
 mod clock;
 pub mod config;
+pub mod config_types;
 pub mod cookies;
 pub mod device_names;
 pub mod dns64;
@@ -45,8 +47,8 @@ pub mod upstream_probe;
 mod upstream_probe_wire;
 mod upstream_proxy;
 mod upstream_transport;
-mod wire;
-mod wire_fast;
+pub mod wire;
+pub mod wire_fast;
 
 pub use acl::{AccessController, AclDecision, IpNet};
 pub use blocked_services::{

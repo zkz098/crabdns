@@ -13,7 +13,6 @@ use crate::blocked_services::BlockedServicesMatcher;
 use crate::cache::{CacheKey, DnsCache};
 use crate::cf_cdn::{CfCdnConfig, CfCdnManager};
 use crate::clients::{ClientGroup, ClientNameResolver, ClientProfile, ClientRegistry};
-use crate::clock::monotonic_now_ms;
 use crate::config::{BlockMode, SplitDnsMatchMode, SplitDnsRule, UpstreamGroup, UpstreamStrategy};
 use crate::cookies::DnsCookieEngine;
 use crate::device_names::DhcpLeaseTable;
@@ -98,7 +97,7 @@ pub struct DnsPipeline {
     pub(crate) recursor: ArcSwapOption<BuiltinRecursor>,
     pub(crate) acme_dns_challenges: Arc<DashMap<String, Vec<String>, RandomState>>,
     pub(crate) latency: QueryLatencyHistogram,
-    counters: ServerRuntimeCounters,
+    pub(crate) counters: ServerRuntimeCounters,
 }
 
 fn block_mode_to_u8(mode: BlockMode) -> u8 {
@@ -752,79 +751,5 @@ impl DnsPipeline {
         self.counters
             .filter_last_reload_ms
             .store(elapsed_ms, Ordering::Relaxed);
-    }
-
-    pub fn latency_snapshot(&self) -> LatencyHistogramSnapshot {
-        self.latency.snapshot()
-    }
-
-    pub fn runtime_metrics(&self) -> PipelineRuntimeMetrics {
-        PipelineRuntimeMetrics {
-            log_dropped: self.log_dropped.load(Ordering::Relaxed),
-            singleflight_inflight: self.inflight.inflight_count(),
-            rdns_inflight: self.name_resolver.inflight_count(),
-            acl_tracked_clients: self.acl.load().tracked_clients(),
-            bg_refresh_inflight: MAX_BG_REFRESHES
-                .saturating_sub(self.refresh_limiter.available_permits()),
-            udp_dropped_inflight: self.counters.udp_dropped_inflight.load(Ordering::Relaxed),
-            tcp_active_connections: self.counters.tcp_active_connections.load(Ordering::Relaxed),
-            tcp_rejected_connections: self
-                .counters
-                .tcp_rejected_connections
-                .load(Ordering::Relaxed),
-            dot_active_connections: self.counters.dot_active_connections.load(Ordering::Relaxed),
-            dot_rejected_connections: self
-                .counters
-                .dot_rejected_connections
-                .load(Ordering::Relaxed),
-            doq_active_connections: self.counters.doq_active_connections.load(Ordering::Relaxed),
-            doq_rejected_connections: self
-                .counters
-                .doq_rejected_connections
-                .load(Ordering::Relaxed),
-            web_active_connections: self.counters.web_active_connections.load(Ordering::Relaxed),
-            web_rejected_connections: self
-                .counters
-                .web_rejected_connections
-                .load(Ordering::Relaxed),
-            doh_rejected_inflight: self.counters.doh_rejected_inflight.load(Ordering::Relaxed),
-            doh_timed_out: self.counters.doh_timed_out.load(Ordering::Relaxed),
-            filter_reloads: self.counters.filter_reloads.load(Ordering::Relaxed),
-            filter_last_reload_ms: self.counters.filter_last_reload_ms.load(Ordering::Relaxed),
-        }
-    }
-
-    pub fn pause_blocking(&self, duration_secs: Option<u64>) {
-        let until = match duration_secs {
-            Some(secs) => monotonic_now_ms()
-                .saturating_add(secs.saturating_mul(1000))
-                .min(u64::MAX - 1),
-            None => u64::MAX,
-        };
-        self.pause_until_ms.store(until, Ordering::Relaxed);
-    }
-
-    pub fn resume_blocking(&self) {
-        self.pause_until_ms.store(0, Ordering::Relaxed);
-    }
-
-    pub fn blocking_status(&self) -> (bool, Option<u64>) {
-        let until = self.pause_until_ms.load(Ordering::Relaxed);
-        if until == 0 {
-            return (false, None);
-        }
-        if until == u64::MAX {
-            return (true, None);
-        }
-        let now = monotonic_now_ms();
-        if now >= until {
-            self.pause_until_ms.store(0, Ordering::Relaxed);
-            return (false, None);
-        }
-        (true, Some((until - now).div_ceil(1000)))
-    }
-
-    pub(crate) fn is_blocking_paused(&self) -> bool {
-        self.blocking_status().0
     }
 }

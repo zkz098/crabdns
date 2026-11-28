@@ -14,7 +14,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::ClientConfig;
 
 use crate::clock::monotonic_now_ms;
-use crate::config::UpstreamStrategy;
+use crate::config_types::UpstreamStrategy;
 use crate::error::{CoreError, Result};
 use crate::singleflight::{FlightRole, Singleflight, wait_follower};
 use crate::upstream_health::{EndpointHealth, ProbeGuard, is_upstream_error_rcode, wire_rcode};

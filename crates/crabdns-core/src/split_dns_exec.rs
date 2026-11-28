@@ -11,8 +11,7 @@ use crate::config::CompiledUpstreamPolicy;
 use crate::edns::{EcsConfig, resolve_ecs_subnet};
 use crate::lan::is_private_ptr_domain;
 use crate::pipeline::{DnsPipeline, QueryProtocol};
-use crate::pipeline_exec::{ExchangeError, PolicyFlags};
-use crate::pipeline_types::LogMeta;
+use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
 use crate::split_dns::{CompiledResponseIpRule, RouteTarget, SplitQueryContext};
 use crate::upstream::UpstreamPool;
 

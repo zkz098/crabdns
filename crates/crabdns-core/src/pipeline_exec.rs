@@ -1,58 +1,33 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 
 use crate::acl::AclDecision;
-use crate::cache::{CacheKey, patch_tx_id};
+use crate::cache::CacheKey;
 use crate::clients::{ClientRegistry, ResolvedClientPolicy};
-use crate::config::BlockMode;
 use crate::cookies::CookieCheck;
 use crate::edns::{
-    EDE_BLOCKED, EDE_DNSSEC_BOGUS, EDE_NO_REACHABLE_AUTHORITY, EDE_PROHIBITED, EDE_STALE_ANSWER,
-    EcsConfig, apply_ecs_to_message, extract_edns_client_ip, extract_edns_mac, has_edns_mac,
-    has_private_ecs, resolve_ecs_subnet, set_dnssec_ok, strip_forwarder_edns_options,
+    EDE_BLOCKED, EDE_PROHIBITED, EcsConfig, apply_ecs_to_message, extract_edns_client_ip,
+    extract_edns_mac, has_edns_mac, has_private_ecs, resolve_ecs_subnet, set_dnssec_ok,
+    strip_forwarder_edns_options,
 };
 use crate::error::{CoreError, Result};
 use crate::filter::{FilterAction, FilterDecision};
 use crate::filter_rules::FilterQueryContext;
 use crate::lan::{build_ddr_response, build_hosts_response, is_ddr_query, is_private_ptr_domain};
 use crate::pipeline::{DnsPipeline, QueryContext, QueryOutcome, QueryProtocol};
-use crate::pipeline_cache::cache_upstream_response_msg;
-use crate::pipeline_types::LogMeta;
+use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
 use crate::security::{build_rfc8482_any_response, contains_rebinding_ip_msg};
-use crate::singleflight::{FlightGuard, FlightReceiver, FlightRole, wait_follower};
+use crate::singleflight::FlightRole;
 use crate::split_dns_exec::ResolvedUpstreamRoute;
 use crate::upstream::UpstreamPool;
 use crate::wire::{
     build_blocked_response, build_error_response, build_rewrite_response, extract_answer_summaries,
 };
-
-#[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
-pub(crate) struct PolicyFlags {
-    pub blocking_disabled: bool,
-    pub explicitly_allowed: bool,
-    pub cname_cloaking_on: bool,
-    pub block_mode: BlockMode,
-    pub dnssec_on: bool,
-    pub client_wants_do: bool,
-    pub client_cd: bool,
-    pub dns_rebinding_on: bool,
-    pub dns64_on: bool,
-    pub svcb_strip_ech: bool,
-    pub svcb_strip_hints: bool,
-    pub cf_cdn_on: bool,
-    pub disable_ipv6: bool,
-}
-
-pub(crate) enum ExchangeError {
-    DnssecBogus(String),
-    UpstreamFailed(String),
-}
 
 struct LatencyRecorder<'a> {
     hist: &'a crate::pipeline::QueryLatencyHistogram,
@@ -773,180 +748,5 @@ impl DnsPipeline {
             parsed_msg,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    async fn run_singleflight_leader(
-        &self,
-        guard: FlightGuard<CacheKey, (Vec<u8>, String)>,
-        request: &Message,
-        raw_query: &[u8],
-        upstream_query: &[u8],
-        meta: &LogMeta,
-        policy: Option<&ResolvedClientPolicy>,
-        route: &ResolvedUpstreamRoute,
-        cache_key: CacheKey,
-        base_flags: PolicyFlags,
-        flags: PolicyFlags,
-        global_ecs: &EcsConfig,
-        query_budget: Duration,
-    ) -> std::result::Result<(Vec<u8>, String, Option<Message>), Result<Vec<u8>>> {
-        let exchange_res = match tokio::time::timeout(
-            query_budget,
-            self.execute_route_exchange(
-                route,
-                request,
-                raw_query,
-                upstream_query,
-                meta,
-                base_flags,
-                flags,
-                global_ecs,
-            ),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(ExchangeError::UpstreamFailed(
-                "upstream query deadline exceeded".to_string(),
-            )),
-        };
-
-        match exchange_res {
-            Ok((resp_bytes, upstream_label)) => {
-                let parsed = Message::from_vec(&resp_bytes).ok();
-                let rebinding_hit = !flags.blocking_disabled
-                    && !flags.explicitly_allowed
-                    && flags.dns_rebinding_on
-                    && parsed.as_ref().is_some_and(contains_rebinding_ip_msg);
-                let cname_hit = if !flags.blocking_disabled
-                    && !flags.explicitly_allowed
-                    && flags.cname_cloaking_on
-                    && let Some(ref msg) = parsed
-                {
-                    match self.check_cname_cloaking_msg(
-                        policy,
-                        meta,
-                        request,
-                        msg,
-                        flags.block_mode,
-                    ) {
-                        Ok(hit) => hit.is_some(),
-                        Err(err) => return Err(Err(err)),
-                    }
-                } else {
-                    false
-                };
-                if !(rebinding_hit || cname_hit || flags.dnssec_on && flags.client_cd)
-                    && let Some(ref msg) = parsed
-                {
-                    let cache = self.cache.load();
-                    let _ = cache_upstream_response_msg(&cache, cache_key, &resp_bytes, msg);
-                }
-                guard.complete(Ok((resp_bytes.clone(), upstream_label.clone())));
-                Ok((resp_bytes, upstream_label, parsed))
-            }
-            Err(ExchangeError::DnssecBogus(label)) => {
-                guard.complete(Err(format!("dnssec:bogus:{label}")));
-                self.emit_log(
-                    meta,
-                    QueryOutcome::Error,
-                    Some("dnssec:bogus".to_string()),
-                    Some("dnssec".to_string()),
-                    Some(label),
-                    "SERVFAIL",
-                    Vec::new(),
-                );
-                let resp = build_error_response(request, ResponseCode::ServFail).map(|bytes| {
-                    self.maybe_attach_ede(
-                        request,
-                        bytes,
-                        EDE_DNSSEC_BOGUS,
-                        Some("DNSSEC validation failed"),
-                    )
-                });
-                Err(resp)
-            }
-            Err(ExchangeError::UpstreamFailed(err)) => {
-                if self.serve_stale_enabled.load(Ordering::Relaxed)
-                    && let Some(stale_bytes) =
-                        self.cache.load().get_stale_fallback(&cache_key, request.id)
-                {
-                    tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed; serving RFC 8767 stale answer");
-                    let resp_with_ede = self.maybe_attach_ede(
-                        request,
-                        stale_bytes,
-                        EDE_STALE_ANSWER,
-                        Some("Stale answer served after upstream failure"),
-                    );
-                    let parsed = Message::from_vec(&resp_with_ede).ok();
-                    guard.complete(Ok((resp_with_ede.clone(), "cache:stale".to_string())));
-                    return Ok((resp_with_ede, "cache:stale".to_string(), parsed));
-                }
-                tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed");
-                guard.complete(Err(err));
-                self.emit_log(
-                    meta,
-                    QueryOutcome::Error,
-                    None,
-                    None,
-                    None,
-                    "SERVFAIL",
-                    Vec::new(),
-                );
-                let resp = build_error_response(request, ResponseCode::ServFail).map(|bytes| {
-                    self.maybe_attach_ede(
-                        request,
-                        bytes,
-                        EDE_NO_REACHABLE_AUTHORITY,
-                        Some("All upstream servers failed"),
-                    )
-                });
-                Err(resp)
-            }
-        }
-    }
-
-    async fn await_singleflight_follower(
-        &self,
-        request: &Message,
-        meta: &LogMeta,
-        rx: FlightReceiver<(Vec<u8>, String)>,
-        query_budget: Duration,
-    ) -> std::result::Result<(Vec<u8>, String, Option<Message>), Result<Vec<u8>>> {
-        let wait_budget = query_budget.saturating_add(Duration::from_secs(1));
-        let wait_res = match tokio::time::timeout(wait_budget, wait_follower(rx)).await {
-            Ok(res) => res,
-            Err(_) => Err("singleflight wait deadline exceeded".to_string()),
-        };
-        match wait_res {
-            Ok((mut bytes, label)) => {
-                patch_tx_id(&mut bytes, request.id);
-                let parsed = Message::from_vec(&bytes).ok();
-                Ok((bytes, label, parsed))
-            }
-            Err(err_msg) => {
-                let (matched_rule, matched_list, upstream_opt) =
-                    if let Some(label) = err_msg.strip_prefix("dnssec:bogus:") {
-                        (
-                            Some("dnssec:bogus".to_string()),
-                            Some("dnssec".to_string()),
-                            Some(label.to_string()),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
-                self.emit_log(
-                    meta,
-                    QueryOutcome::Error,
-                    matched_rule,
-                    matched_list,
-                    upstream_opt,
-                    "SERVFAIL",
-                    Vec::new(),
-                );
-                Err(build_error_response(request, ResponseCode::ServFail))
-            }
-        }
     }
 }
