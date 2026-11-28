@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "crabdns-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -735,7 +735,7 @@ dependencies = [
 
 [[package]]
 name = "crabdns-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "crabdns-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "crabdns-core",
@@ -794,7 +794,7 @@ dependencies = [
 
 [[package]]
 name = "crabdns-web"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arc-swap",
  "argon2",
