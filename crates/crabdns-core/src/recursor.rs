@@ -384,8 +384,8 @@ fn build_recursor_options(
             .ns_cache_size
             .unwrap_or(DEFAULT_NS_CACHE_SIZE)
             .max(64),
-        // Converge response caching into CrabDNS's outer DnsCache by default.
-        response_cache_size: config.response_cache_size.unwrap_or(0),
+        // Keep a compact internal recursor cache (default 4096) for intermediate NS/DNSSEC lookups.
+        response_cache_size: config.response_cache_size.unwrap_or(4_096),
         opportunistic_encryption: if config.opportunistic_encryption.unwrap_or(false) {
             OpportunisticEncryption::Enabled {
                 config: OpportunisticEncryptionConfig {
@@ -607,7 +607,7 @@ impl BuiltinRecursor {
         Ok(Self {
             validating,
             non_validating,
-            timeout: Duration::from_millis(timeout_ms.max(2_000)),
+            timeout: Duration::from_millis(timeout_ms.max(8_000)),
             dnssec_validate: config.dnssec_validate,
             ipv6_active: use_v6,
             ntas,

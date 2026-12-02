@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use crabdns_core::{
-    Config, DEFAULT_ROOT_ZONE_URL, DnsPipeline, LocalRootZone, fetch_and_store_root_zone,
+    Config, DEFAULT_ROOT_ZONE_URL, DnsPipeline, LocalRootZone,
+    fetch_and_store_root_zone_with_bootstrap,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -54,7 +55,13 @@ pub fn spawn_local_root_watch_task(
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or(DEFAULT_ROOT_ZONE_URL)
                         .to_string();
-                    match fetch_and_store_root_zone(&url, &cache_path).await {
+                    match fetch_and_store_root_zone_with_bootstrap(
+                        &url,
+                        &cache_path,
+                        &cfg.bootstrap_dns,
+                    )
+                    .await
+                    {
                         Ok(zone) => {
                             let stats = zone.stats();
                             tracing::info!(

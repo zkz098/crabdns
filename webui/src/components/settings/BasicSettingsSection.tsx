@@ -74,7 +74,8 @@ export function BasicSettingsSection(props: SettingsViewProps) {
     try {
       const res = await fetch("/api/recursive/root-zone/refresh", { method: "POST" });
       if (!res.ok) {
-        setRootRefreshStatus(`HTTP ${res.status}`);
+        const body = await res.json().catch(() => null);
+        setRootRefreshStatus(body?.error || `HTTP ${res.status}`);
         return;
       }
       const data: LocalRootStats = await res.json();

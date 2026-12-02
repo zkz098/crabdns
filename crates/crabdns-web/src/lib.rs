@@ -12,8 +12,8 @@ use axum::{Json, Router};
 use crabdns_core::{
     BlockedServiceInfo, CacheStats, Config, DEFAULT_ROOT_ZONE_URL, DnsPipeline, FilterStats,
     LocalRootStats, NsecCacheStats, QueryEvent, RecursorStats, RootProbeReport,
-    UpstreamCapabilities, UpstreamStatus, fetch_and_store_root_zone, list_blocked_services,
-    probe_root_servers, probe_upstreams as probe_upstream_caps,
+    UpstreamCapabilities, UpstreamStatus, fetch_and_store_root_zone_with_bootstrap,
+    list_blocked_services, probe_root_servers, probe_upstreams as probe_upstream_caps,
 };
 use crabdns_storage::{LogsFilter, StatsSnapshot, StorageEngine};
 use rust_embed::Embed;
@@ -529,7 +529,7 @@ async fn refresh_recursive_root_zone(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_ROOT_ZONE_URL);
-    let zone = fetch_and_store_root_zone(url, &cache_path)
+    let zone = fetch_and_store_root_zone_with_bootstrap(url, &cache_path, &cfg.bootstrap_dns)
         .await
         .map_err(|err| {
             (

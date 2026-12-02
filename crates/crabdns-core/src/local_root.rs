@@ -422,8 +422,35 @@ fn add_matching_rrsigs(resp: &mut Message, rrsigs: &[Record], covered: RecordTyp
 /// Fetches the root zone over HTTPS from `url`, validates it by parsing, and
 /// atomically writes it to `cache_path`.
 pub async fn fetch_and_store_root_zone(url: &str, cache_path: &Path) -> Result<Arc<LocalRootZone>> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+    fetch_and_store_root_zone_with_bootstrap(url, cache_path, &[]).await
+}
+
+/// Fetches the root zone over HTTPS using `bootstrap_dns` (falling back to public
+/// bootstrap IPs when empty) to avoid self-referential DNS loops when system DNS
+/// points to `CrabDNS` itself.
+pub async fn fetch_and_store_root_zone_with_bootstrap(
+    url: &str,
+    cache_path: &Path,
+    bootstrap_dns: &[String],
+) -> Result<Arc<LocalRootZone>> {
+    let fallback_specs = [
+        "1.1.1.1".to_string(),
+        "8.8.8.8".to_string(),
+        "223.5.5.5".to_string(),
+    ];
+    let specs = if bootstrap_dns.is_empty() {
+        &fallback_specs[..]
+    } else {
+        bootstrap_dns
+    };
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    if let Ok(resolver) =
+        crate::upstream::BootstrapResolver::new(specs, std::time::Duration::from_secs(5))
+        && !resolver.is_empty()
+    {
+        builder = builder.dns_resolver(Arc::new(resolver));
+    }
+    let client = builder
         .build()
         .map_err(|e| CoreError::Upstream(format!("failed to build HTTP client: {e}")))?;
     let resp = client

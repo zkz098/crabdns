@@ -27,7 +27,7 @@ fn test_builtin_recursor_initializes() {
     };
     let recursor = BuiltinRecursor::new(&cfg, 5000).expect("recursor should initialize");
     assert!(!recursor.is_ipv6_active());
-    assert_eq!(recursor.timeout(), Duration::from_millis(5000));
+    assert_eq!(recursor.timeout(), Duration::from_millis(8000));
     let stats = recursor.stats();
     assert_eq!(stats.queries_total, 0);
     assert!(!stats.ipv6_active);
