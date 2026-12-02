@@ -262,19 +262,18 @@ pub fn build_ddr_response(request: &Message, cfg: &DdrConfig) -> Result<Vec<u8>>
     }
 
     if cfg.doh_enabled {
-        let mut params = vec![
-            (
-                SvcParamKey::Alpn,
-                SvcParamValue::Alpn(Alpn(vec!["h2".to_string()])),
-            ),
-            (
-                SvcParamKey::Unknown(7),
-                SvcParamValue::Unknown(Unknown(b"/dns-query{?dns}".to_vec())),
-            ),
-        ];
+        // RFC 9460 requires SvcParams in strictly ascending key order: alpn(1), port(3), dohpath(7).
+        let mut params = vec![(
+            SvcParamKey::Alpn,
+            SvcParamValue::Alpn(Alpn(vec!["h2".to_string()])),
+        )];
         if let Some(port) = cfg.doh_port.filter(|&p| p != 443) {
             params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
         }
+        params.push((
+            SvcParamKey::Unknown(7),
+            SvcParamValue::Unknown(Unknown(b"/dns-query{?dns}".to_vec())),
+        ));
         let svcb = SVCB::new(3, target, params);
         resp.add_answer(Record::from_rdata(owner, 300, RData::SVCB(svcb)));
     }
@@ -347,6 +346,29 @@ fd00::50 nas.local
         let resp = Message::from_vec(&wire).unwrap();
         assert_eq!(resp.answers.len(), 2);
         assert_eq!(resp.answers[0].record_type(), RecordType::SVCB);
+    }
+
+    #[test]
+    fn test_ddr_response_custom_ports() {
+        let mut req = Message::new(8, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_ascii("_dns.resolver.arpa.").unwrap(),
+            RecordType::SVCB,
+        ));
+        let cfg = DdrConfig {
+            enabled: true,
+            hostname: Some("dns.home.zkz098.cn".to_string()),
+            dot_port: Some(8853),
+            doq_port: Some(8853),
+            doh_enabled: true,
+            doh_port: Some(8443),
+        };
+        let wire = build_ddr_response(&req, &cfg).unwrap();
+        let resp = Message::from_vec(&wire).unwrap();
+        assert_eq!(resp.answers.len(), 3);
+        for ans in &resp.answers {
+            assert_eq!(ans.record_type(), RecordType::SVCB);
+        }
     }
 
     #[test]
