@@ -4,9 +4,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
+use chrono::NaiveDateTime;
+use hickory_proto::dnssec::Algorithm;
+use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC, RRSIG, SigInput};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::txt::{Parser, parse_ttl};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -68,10 +70,13 @@ impl LocalRootZone {
     pub fn from_zone_text(zone_text: &str) -> Result<Self> {
         let mut filtered = String::with_capacity(zone_text.len());
         let mut nsec_by_owner: BTreeMap<Name, (NSEC, Record, Option<Record>)> = BTreeMap::new();
+        let mut parsed_rrsigs: Vec<(Name, Record)> = Vec::new();
         for line in zone_text.lines() {
             if let Some((owner, nsec, rec)) = try_parse_nsec_line(line) {
                 nsec_by_owner.insert(owner, (nsec, rec, None));
-            } else {
+            } else if let Some((owner, rec)) = try_parse_rrsig_line(line) {
+                parsed_rrsigs.push((owner, rec));
+            } else if !is_ignored_zone_line(line) {
                 filtered.push_str(line);
                 filtered.push('\n');
             }
@@ -83,6 +88,9 @@ impl LocalRootZone {
 
         let mut acc = RootZoneAccumulator::default();
         acc.collect_records(records_map);
+        for (owner, rec) in &parsed_rrsigs {
+            acc.ingest_record(owner, owner.is_root(), rec);
+        }
 
         if acc.root_ns.is_empty() && acc.known_tlds.is_empty() {
             return Err(CoreError::Config(
@@ -347,7 +355,7 @@ fn add_matching_authority_rrsigs(resp: &mut Message, rrsigs: &[Record], covered:
     }
 }
 
-fn try_parse_nsec_line(line: &str) -> Option<(Name, NSEC, Record)> {
+fn split_zone_line_header(line: &str) -> Option<(Name, u32, &str, std::str::SplitWhitespace<'_>)> {
     let trimmed = line.split(';').next()?.trim();
     if trimmed.is_empty() {
         return None;
@@ -365,12 +373,28 @@ fn try_parse_nsec_line(line: &str) -> Option<(Name, NSEC, Record)> {
     } else {
         class_or_type
     };
+    let mut owner = Name::from_ascii(owner_str).ok()?;
+    owner.set_fqdn(true);
+    Some((owner, ttl, rtype_str, parts))
+}
+
+fn is_ignored_zone_line(line: &str) -> bool {
+    let Some((_, _, rtype_str, _)) = split_zone_line_header(line) else {
+        return false;
+    };
+    rtype_str.eq_ignore_ascii_case("ZONEMD")
+        || rtype_str.eq_ignore_ascii_case("NSEC3")
+        || rtype_str.eq_ignore_ascii_case("NSEC3PARAM")
+        || rtype_str.eq_ignore_ascii_case("CDS")
+        || rtype_str.eq_ignore_ascii_case("KEY")
+}
+
+fn try_parse_nsec_line(line: &str) -> Option<(Name, NSEC, Record)> {
+    let (owner, ttl, rtype_str, mut parts) = split_zone_line_header(line)?;
     if !rtype_str.eq_ignore_ascii_case("NSEC") {
         return None;
     }
     let next_str = parts.next()?;
-    let mut owner = Name::from_ascii(owner_str).ok()?;
-    owner.set_fqdn(true);
     let mut next_domain = Name::from_ascii(next_str).ok()?;
     next_domain.set_fqdn(true);
 
@@ -387,6 +411,88 @@ fn try_parse_nsec_line(line: &str) -> Option<(Name, NSEC, Record)> {
         RData::DNSSEC(DNSSECRData::NSEC(nsec.clone())),
     );
     Some((owner, nsec, rec))
+}
+
+fn parse_covered_type(token: &str) -> Option<RecordType> {
+    if token.eq_ignore_ascii_case("ZONEMD") {
+        return Some(RecordType::Unknown(63));
+    }
+    RecordType::from_str(token).ok()
+}
+
+fn parse_dnssec_timestamp(token: &str) -> Option<SerialNumber> {
+    if token.len() == 14
+        && let Ok(dt) = NaiveDateTime::parse_from_str(token, "%Y%m%d%H%M%S")
+        && let Ok(secs) = u32::try_from(dt.and_utc().timestamp())
+    {
+        return Some(SerialNumber::new(secs));
+    }
+    token.parse::<u32>().ok().map(SerialNumber::new)
+}
+
+fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ if byte.is_ascii_whitespace() => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn try_parse_rrsig_line(line: &str) -> Option<(Name, Record)> {
+    let (owner, ttl, rtype_str, mut parts) = split_zone_line_header(line)?;
+    if !rtype_str.eq_ignore_ascii_case("RRSIG") {
+        return None;
+    }
+    let type_covered = parse_covered_type(parts.next()?)?;
+    let alg_num = parts.next()?.parse::<u8>().ok()?;
+    let algorithm = Algorithm::from_u8(alg_num);
+    let num_labels = parts.next()?.parse::<u8>().ok()?;
+    let original_ttl = parse_ttl(parts.next()?).ok()?;
+    let sig_expiration = parse_dnssec_timestamp(parts.next()?)?;
+    let sig_inception = parse_dnssec_timestamp(parts.next()?)?;
+    let key_tag = parts.next()?.parse::<u16>().ok()?;
+    let mut signer_name = Name::from_ascii(parts.next()?).ok()?;
+    signer_name.set_fqdn(true);
+    let sig_b64: String = parts.collect();
+    if sig_b64.is_empty() {
+        return None;
+    }
+    let sig = decode_base64_std(&sig_b64)?;
+
+    let input = SigInput {
+        type_covered,
+        algorithm,
+        num_labels,
+        original_ttl,
+        sig_expiration,
+        sig_inception,
+        key_tag,
+        signer_name,
+    };
+    let rec = Record::from_rdata(
+        owner.clone(),
+        ttl,
+        RData::DNSSEC(DNSSECRData::RRSIG(RRSIG::from_sig(input, sig))),
+    );
+    Some((owner, rec))
 }
 
 fn extract_tld(name: &Name) -> Option<Name> {
@@ -549,5 +655,46 @@ org. 86400 IN NSEC . NS DS RRSIG NSEC
         assert_eq!(stats.ds_hits, 1);
         assert_eq!(stats.nsec_nxdomain_hits, 1);
         assert_eq!(stats.tld_count, 2);
+    }
+
+    #[test]
+    fn test_local_root_zone_parses_rrsig_and_skips_zonemd() {
+        let zone_with_rrsig = "\
+. 86400 IN SOA a.root-servers.net. nstld.verisign-grs.com. 2026120200 1800 900 604800 86400
+. 86400 IN RRSIG SOA 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
+. 518400 IN NS a.root-servers.net.
+. 518400 IN RRSIG NS 8 0 518400 20261215050000 20261202040000 8763 . AQIDBA==
+. 86400 IN ZONEMD 2026120200 1 241 AABBCCDDEEFF
+. 86400 IN RRSIG ZONEMD 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
+. 86400 IN NSEC com. NS SOA RRSIG NSEC DNSKEY ZONEMD
+. 86400 IN RRSIG NSEC 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
+com. 172800 IN NS a.gtld-servers.net.
+com. 86400 IN DS 19718 13 2 8ACBB0CD28F41250A80A491389424D341522D946B0DA0C0291F2D3D771D7805A
+com. 86400 IN RRSIG DS 8 1 86400 20261215050000 20261202040000 8763 . AQIDBA==
+com. 86400 IN NSEC org. NS DS RRSIG NSEC
+com. 86400 IN RRSIG NSEC 8 1 86400 20261215050000 20261202040000 8763 . AQIDBA==
+org. 172800 IN NS a0.org.afilias-nst.info.
+org. 86400 IN NSEC . NS DS RRSIG NSEC
+";
+        let root = LocalRootZone::from_zone_text(zone_with_rrsig).unwrap();
+
+        let mut ds_req = Message::new(10, MessageType::Query, OpCode::Query);
+        ds_req.add_query(Query::query(
+            Name::from_str("com.").unwrap(),
+            RecordType::DS,
+        ));
+        let mut edns = hickory_proto::op::Edns::new();
+        edns.set_dnssec_ok(true);
+        ds_req.set_edns(edns);
+
+        let ds_resp = Message::from_vec(&root.try_answer(&ds_req).unwrap()).unwrap();
+        assert_eq!(ds_resp.response_code, ResponseCode::NoError);
+        assert_eq!(ds_resp.answers.len(), 2);
+        assert!(
+            ds_resp
+                .answers
+                .iter()
+                .any(|r| r.record_type() == RecordType::RRSIG)
+        );
     }
 }
