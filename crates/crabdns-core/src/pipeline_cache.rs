@@ -14,7 +14,7 @@ use crate::error::Result;
 use crate::filter::FilterAction;
 use crate::filter_rules::FilterQueryContext;
 use crate::pipeline::{DnsPipeline, QueryEvent, QueryOutcome};
-use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
+use crate::pipeline_types::{ExchangeError, FastLogMeta, LogMeta, PolicyFlags};
 use crate::security::contains_rebinding_ip_msg;
 use crate::singleflight::{FlightGuard, FlightReceiver, wait_follower};
 use crate::split_dns_exec::ResolvedUpstreamRoute;
@@ -129,6 +129,10 @@ impl DnsPipeline {
         let Some(tx) = &self.log_tx else {
             return;
         };
+        if tx.capacity() == 0 {
+            self.log_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let elapsed_us = u64::try_from(meta.start.elapsed().as_micros()).unwrap_or(u64::MAX);
         let event = QueryEvent {
             timestamp: Utc::now(),
@@ -138,7 +142,7 @@ impl DnsPipeline {
             profile_id: meta.profile_id.clone(),
             protocol: meta.protocol,
             domain: meta.domain.clone(),
-            qtype: meta.qtype.to_string(),
+            qtype: qtype_to_string(meta.qtype),
             outcome,
             matched_rule,
             matched_list,
@@ -151,6 +155,67 @@ impl DnsPipeline {
             self.log_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_fast_log(
+        &self,
+        meta: &FastLogMeta<'_>,
+        outcome: QueryOutcome,
+        matched_rule: Option<String>,
+        matched_list: Option<String>,
+        upstream: Option<&str>,
+        rcode: &str,
+        answers: &[String],
+        elapsed_us: u64,
+    ) {
+        let Some(tx) = &self.log_tx else {
+            return;
+        };
+        if tx.capacity() == 0 {
+            self.log_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let event = QueryEvent {
+            timestamp: Utc::now(),
+            client_ip: meta.client_addr.ip().to_string(),
+            client_name: meta.client_name.map(str::to_string),
+            client_id: None,
+            profile_id: meta.profile_id.map(str::to_string),
+            protocol: crate::pipeline::QueryProtocol::Udp,
+            domain: meta.domain.to_string(),
+            qtype: qtype_to_string(meta.qtype),
+            outcome,
+            matched_rule,
+            matched_list,
+            upstream: upstream.map(str::to_string),
+            elapsed_us,
+            rcode: rcode.to_string(),
+            answers: answers.to_vec(),
+        };
+        if tx.try_send(event).is_err() {
+            self.log_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline]
+fn qtype_to_string(qtype: RecordType) -> String {
+    let s = match qtype {
+        RecordType::A => "A",
+        RecordType::AAAA => "AAAA",
+        RecordType::HTTPS => "HTTPS",
+        RecordType::SVCB => "SVCB",
+        RecordType::PTR => "PTR",
+        RecordType::TXT => "TXT",
+        RecordType::CNAME => "CNAME",
+        RecordType::MX => "MX",
+        RecordType::NS => "NS",
+        RecordType::SOA => "SOA",
+        RecordType::SRV => "SRV",
+        RecordType::ANY => "ANY",
+        _ => return qtype.to_string(),
+    };
+    s.to_string()
 }
 
 struct RefreshGuard {

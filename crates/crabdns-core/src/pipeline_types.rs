@@ -19,6 +19,15 @@ pub(crate) struct LogMeta {
     pub start: Instant,
 }
 
+pub(crate) struct FastLogMeta<'a> {
+    pub client_addr: SocketAddr,
+    pub client_name: Option<&'a str>,
+    pub profile_id: Option<&'a str>,
+    pub domain: &'a str,
+    pub qtype: RecordType,
+    pub start: Instant,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]

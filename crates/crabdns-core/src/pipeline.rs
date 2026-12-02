@@ -13,7 +13,10 @@ use crate::blocked_services::BlockedServicesMatcher;
 use crate::cache::{CacheKey, DnsCache};
 use crate::cf_cdn::{CfCdnConfig, CfCdnManager};
 use crate::clients::{ClientGroup, ClientNameResolver, ClientProfile, ClientRegistry};
-use crate::config::{BlockMode, SplitDnsMatchMode, SplitDnsRule, UpstreamGroup, UpstreamStrategy};
+use crate::config::{
+    BlockMode, CompiledUpstreamPolicy, SplitDnsMatchMode, SplitDnsRule, UpstreamGroup,
+    UpstreamStrategy,
+};
 use crate::cookies::DnsCookieEngine;
 use crate::device_names::DhcpLeaseTable;
 use crate::dns64::Dns64Config;
@@ -49,6 +52,8 @@ pub struct DnsPipeline {
     pub(crate) upstream_groups: ArcSwap<UpstreamGroupRegistry>,
     pub(crate) split_router: ArcSwap<SplitUpstreamRouter>,
     pub(crate) split_dns_before_client_upstreams: AtomicBool,
+    pub(crate) split_client_policy_cache:
+        DashMap<(u64, u64), (Arc<CompiledUpstreamPolicy>, Arc<str>), RandomState>,
     pub(crate) acl: ArcSwap<AccessController>,
     pub(crate) trusted_forwarders: ArcSwap<Vec<IpNet>>,
     pub(crate) clients: ArcSwap<ClientRegistry>,
@@ -131,6 +136,7 @@ impl DnsPipeline {
             upstream_groups: ArcSwap::from_pointee(UpstreamGroupRegistry::empty()),
             split_router: ArcSwap::from_pointee(SplitUpstreamRouter::empty()),
             split_dns_before_client_upstreams: AtomicBool::new(false),
+            split_client_policy_cache: DashMap::with_hasher(RandomState::default()),
             acl: ArcSwap::from_pointee(default_acl),
             trusted_forwarders: ArcSwap::from_pointee(Vec::new()),
             clients: ArcSwap::from_pointee(ClientRegistry::empty()),
@@ -240,6 +246,7 @@ impl DnsPipeline {
 
     pub fn swap_clients(&self, next: ClientRegistry) {
         self.clients.store(Arc::new(next));
+        self.split_client_policy_cache.clear();
     }
 
     pub fn set_rdns_enabled(&self, enabled: bool) {
@@ -460,6 +467,7 @@ impl DnsPipeline {
 
     pub fn swap_split_dns(&self, router: SplitUpstreamRouter) {
         self.split_router.store(Arc::new(router));
+        self.split_client_policy_cache.clear();
     }
 
     pub fn set_cname_cloaking(&self, enabled: bool) {

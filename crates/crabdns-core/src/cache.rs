@@ -29,6 +29,100 @@ pub struct CacheKey {
     pub upstream_scope: Option<String>,
 }
 
+const INLINE_KEY_STR_CAP: usize = 63;
+
+#[derive(Debug, Clone)]
+enum FastKeyStr {
+    Inline {
+        len: u8,
+        buf: [u8; INLINE_KEY_STR_CAP],
+    },
+    Heap(Arc<str>),
+}
+
+impl FastKeyStr {
+    fn from_str(s: &str) -> Self {
+        if s.len() <= INLINE_KEY_STR_CAP {
+            let mut buf = [0_u8; INLINE_KEY_STR_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline {
+                len: s.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(Arc::from(s))
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+            }
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+impl PartialEq for FastKeyStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for FastKeyStr {}
+
+impl std::hash::Hash for FastKeyStr {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct InternalCacheKey {
+    qname: FastKeyStr,
+    qtype: u16,
+    qclass: u16,
+    ecs_subnet: Option<(IpAddr, u8)>,
+    dnssec_do: bool,
+    upstream_scope: Option<FastKeyStr>,
+}
+
+impl InternalCacheKey {
+    fn from_cache_key(key: &CacheKey) -> Self {
+        Self {
+            qname: FastKeyStr::from_str(&key.qname),
+            qtype: key.qtype,
+            qclass: key.qclass,
+            ecs_subnet: key.ecs_subnet,
+            dnssec_do: key.dnssec_do,
+            upstream_scope: key.upstream_scope.as_deref().map(FastKeyStr::from_str),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        ecs_subnet: Option<(IpAddr, u8)>,
+        dnssec_do: bool,
+        upstream_scope: Option<&str>,
+    ) -> Self {
+        Self {
+            qname: FastKeyStr::from_str(qname),
+            qtype,
+            qclass,
+            ecs_subnet,
+            dnssec_do,
+            upstream_scope: upstream_scope.map(FastKeyStr::from_str),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CachedEntry {
     pub wire_bytes: Box<[u8]>,
@@ -133,7 +227,7 @@ pub struct CacheStats {
 }
 
 pub struct DnsCache {
-    inner: Cache<CacheKey, Arc<CachedEntry>, RandomState>,
+    inner: Cache<InternalCacheKey, Arc<CachedEntry>, RandomState>,
     optimistic: bool,
     min_ttl_secs: u32,
     max_ttl_secs: u32,
@@ -224,11 +318,47 @@ impl DnsCache {
         query_id: u16,
         out: &mut Vec<u8>,
     ) -> Option<(Arc<CachedEntry>, bool, bool)> {
+        let internal = InternalCacheKey::from_cache_key(key);
+        self.get_entry_into_internal(&internal, query_id, Instant::now(), out)
+    }
+
+    /// Zero-allocation cache lookup from borrowed key parts using a caller-supplied `now`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_entry_into_parts_at(
+        &self,
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        ecs_subnet: Option<(IpAddr, u8)>,
+        dnssec_do: bool,
+        upstream_scope: Option<&str>,
+        query_id: u16,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Option<(Arc<CachedEntry>, bool, bool)> {
+        let internal = InternalCacheKey::from_parts(
+            qname,
+            qtype,
+            qclass,
+            ecs_subnet,
+            dnssec_do,
+            upstream_scope,
+        );
+        self.get_entry_into_internal(&internal, query_id, now, out)
+    }
+
+    fn get_entry_into_internal(
+        &self,
+        key: &InternalCacheKey,
+        query_id: u16,
+        now: Instant,
+        out: &mut Vec<u8>,
+    ) -> Option<(Arc<CachedEntry>, bool, bool)> {
         let Some(entry) = self.inner.get(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let elapsed = entry.inserted_at.elapsed();
+        let elapsed = now.saturating_duration_since(entry.inserted_at);
 
         if elapsed <= entry.ttl {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -283,10 +413,11 @@ impl DnsCache {
     /// `STALE_RESPONSE_TTL_SECS`) if the entry is still within `stale_grace`, regardless of
     /// whether optimistic caching is enabled.
     pub fn get_stale_fallback(&self, key: &CacheKey, query_id: u16) -> Option<Vec<u8>> {
-        let entry = self.inner.get(key)?;
+        let internal = InternalCacheKey::from_cache_key(key);
+        let entry = self.inner.get(&internal)?;
         let elapsed = entry.inserted_at.elapsed();
         if elapsed > entry.ttl.saturating_add(self.stale_grace) {
-            self.inner.invalidate(key);
+            self.inner.invalidate(&internal);
             return None;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
@@ -309,7 +440,7 @@ impl DnsCache {
             scan_rr_ttl_offsets(&wire_bytes, self.min_ttl_secs, clamped_ttl).into_boxed_slice();
         let meta = extract_cached_meta(&wire_bytes);
         self.inner.insert(
-            key,
+            InternalCacheKey::from_cache_key(&key),
             Arc::new(CachedEntry {
                 wire_bytes: wire_bytes.into_boxed_slice(),
                 inserted_at: Instant::now(),
@@ -326,7 +457,8 @@ impl DnsCache {
     }
 
     pub fn clear_refresh_inflight(&self, key: &CacheKey) {
-        if let Some(entry) = self.inner.get(key) {
+        let internal = InternalCacheKey::from_cache_key(key);
+        if let Some(entry) = self.inner.get(&internal) {
             entry.refresh_inflight.store(false, Ordering::Release);
         }
     }
@@ -346,12 +478,15 @@ impl DnsCache {
                 continue;
             }
             out.push(PersistedCacheEntry {
-                qname: key.qname.clone(),
+                qname: key.qname.as_str().to_string(),
                 qtype: key.qtype,
                 qclass: key.qclass,
                 ecs_subnet: key.ecs_subnet,
                 dnssec_do: key.dnssec_do,
-                upstream_scope: key.upstream_scope.clone(),
+                upstream_scope: key
+                    .upstream_scope
+                    .as_ref()
+                    .map(|s| s.as_str().to_string()),
                 wire_bytes: entry.wire_bytes.to_vec(),
                 expires_at_unix_secs: expires_at,
                 ttl_secs,
@@ -385,14 +520,14 @@ impl DnsCache {
                     .checked_sub(total_elapsed)
                     .unwrap_or_else(Instant::now)
             };
-            let key = CacheKey {
-                qname: item.qname,
-                qtype: item.qtype,
-                qclass: item.qclass,
-                ecs_subnet: item.ecs_subnet,
-                dnssec_do: item.dnssec_do,
-                upstream_scope: item.upstream_scope,
-            };
+            let key = InternalCacheKey::from_parts(
+                &item.qname,
+                item.qtype,
+                item.qclass,
+                item.ecs_subnet,
+                item.dnssec_do,
+                item.upstream_scope.as_deref(),
+            );
             let effective_ttl = item.ttl_secs.max(1);
             let ttl_offsets: Box<[(usize, u32)]> = scan_rr_ttl_offsets(
                 &item.wire_bytes,
@@ -514,8 +649,9 @@ mod tests {
             refresh_inflight: AtomicBool::new(false),
         });
 
+        let ikey = InternalCacheKey::from_cache_key(&key);
         let opt_cache = DnsCache::new(10, true);
-        opt_cache.inner.insert(key.clone(), Arc::clone(&expired));
+        opt_cache.inner.insert(ikey.clone(), Arc::clone(&expired));
         let hit1 = opt_cache.get(&key, 0x1122).expect("optimistic stale hit");
         assert!(hit1.is_stale);
         assert!(hit1.needs_refresh);
@@ -527,7 +663,7 @@ mod tests {
         assert!(!hit2.needs_refresh);
 
         let strict_cache = DnsCache::new(10, false);
-        strict_cache.inner.insert(key.clone(), expired);
+        strict_cache.inner.insert(ikey, expired);
         assert!(strict_cache.get(&key, 0x1122).is_none());
     }
 
@@ -543,13 +679,14 @@ mod tests {
             upstream_scope: None,
         };
         // TTL below min (5s -> clamped to 30s)
+        let ikey = InternalCacheKey::from_cache_key(&key);
         cache.insert(key.clone(), vec![0x00, 0x01, 0x81, 0x80], 5);
-        let entry = cache.inner.get(&key).unwrap();
+        let entry = cache.inner.get(&ikey).unwrap();
         assert_eq!(entry.ttl, Duration::from_secs(30));
 
         // Simulate 90% elapsed (27s of 30s)
         cache.inner.insert(
-            key.clone(),
+            ikey,
             Arc::new(CachedEntry {
                 wire_bytes: vec![0x00, 0x01, 0x81, 0x80].into_boxed_slice(),
                 inserted_at: Instant::now()
@@ -635,8 +772,9 @@ mod tests {
         let offsets: Box<[(usize, u32)]> =
             scan_rr_ttl_offsets(&wire, 10, 86_400).into_boxed_slice();
         assert_eq!(offsets.len(), 1);
+        let ikey = InternalCacheKey::from_cache_key(&key);
         cache.inner.insert(
-            key.clone(),
+            ikey.clone(),
             Arc::new(CachedEntry {
                 wire_bytes: wire.clone().into_boxed_slice(),
                 inserted_at: Instant::now().checked_sub(Duration::from_secs(40)).unwrap(),
@@ -664,8 +802,9 @@ mod tests {
         );
 
         // Stale hit returns RFC 8767 fixed stale TTL = 30
+        let ikey = InternalCacheKey::from_cache_key(&key);
         cache.inner.insert(
-            key.clone(),
+            ikey.clone(),
             Arc::new(CachedEntry {
                 wire_bytes: wire.into_boxed_slice(),
                 inserted_at: Instant::now()

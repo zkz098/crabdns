@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
@@ -47,12 +48,19 @@ impl<'a> SplitQueryContext<'a> {
     }
 }
 
+static NEXT_TARGET_UID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_route_target_uid() -> u64 {
+    NEXT_TARGET_UID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct RouteTarget {
+    pub target_uid: u64,
     pub pool: Arc<UpstreamPool>,
     pub policy: Arc<CompiledUpstreamPolicy>,
     pub is_local_route: bool,
-    pub scope: String,
+    pub scope: Arc<str>,
 }
 
 #[derive(Clone)]
@@ -281,7 +289,7 @@ impl SplitUpstreamRouter {
             (
                 Arc::clone(&m.target.pool),
                 Arc::clone(&m.target.policy),
-                m.target.scope.clone(),
+                m.target.scope.to_string(),
             )
         })
     }
@@ -533,10 +541,11 @@ where
         &explicit_fallbacks,
     );
     let primary = RouteTarget {
+        target_uid: next_route_target_uid(),
         pool: resolved.pool,
         policy: resolved.policy,
         is_local_route,
-        scope: format!("split:{scope_fp:016x}"),
+        scope: Arc::from(format!("split:{scope_fp:016x}")),
     };
 
     Ok((
@@ -645,10 +654,11 @@ fn build_fallback_targets(
                     bootstrap_dns,
                 )?;
                 out.push(RouteTarget {
+                    target_uid: next_route_target_uid(),
                     pool: resolved.pool,
                     policy: resolved.policy,
                     is_local_route: resolved.is_local,
-                    scope: format!("split-fb:{:016x}", resolved.fingerprint),
+                    scope: Arc::from(format!("split-fb:{:016x}", resolved.fingerprint)),
                 });
             }
         } else {
@@ -660,10 +670,11 @@ fn build_fallback_targets(
                 bootstrap_dns,
             )?;
             out.push(RouteTarget {
+                target_uid: next_route_target_uid(),
                 pool: resolved.pool,
                 policy: resolved.policy,
                 is_local_route: resolved.is_local,
-                scope: format!("split-fb:{:016x}", resolved.fingerprint),
+                scope: Arc::from(format!("split-fb:{:016x}", resolved.fingerprint)),
             });
         }
     }
@@ -671,10 +682,11 @@ fn build_fallback_targets(
     for g in groups.expand_fallback_chain(group_fallbacks) {
         let fp = hash_pool_and_policy(&g.pool, Some(&g.name), &g.policy);
         out.push(RouteTarget {
+            target_uid: next_route_target_uid(),
             pool: g.pool,
             policy: g.policy,
             is_local_route: g.is_local,
-            scope: format!("split-fb:{fp:016x}"),
+            scope: Arc::from(format!("split-fb:{fp:016x}")),
         });
     }
     Ok(out)
@@ -720,10 +732,11 @@ where
             bootstrap_dns,
         )?;
         Some(RouteTarget {
+            target_uid: next_route_target_uid(),
             pool: resolved.pool,
             policy: resolved.policy,
             is_local_route: resolved.is_local,
-            scope: format!("split-rip:{:016x}", resolved.fingerprint),
+            scope: Arc::from(format!("split-rip:{:016x}", resolved.fingerprint)),
         })
     };
 

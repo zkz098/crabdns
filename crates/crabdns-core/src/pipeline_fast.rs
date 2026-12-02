@@ -15,7 +15,7 @@ use crate::filter::{FilterAction, FilterDecision};
 use crate::filter_rules::FilterQueryContext;
 use crate::lan::{is_ddr_query, is_local_domain, is_private_ptr_domain};
 use crate::pipeline::{DnsPipeline, QueryOutcome, QueryProtocol};
-use crate::pipeline_types::LogMeta;
+use crate::pipeline_types::FastLogMeta;
 use crate::rrl::{RrlDecision, classify_response_category};
 use crate::safesearch::match_safesearch;
 use crate::upstream::UpstreamPool;
@@ -59,10 +59,21 @@ impl DnsPipeline {
         let clean_domain = q.clean_domain();
         let qtype = RecordType::from(q.qtype);
 
-        let (policy, meta) = self.build_fast_meta(client_addr, clean_domain, qtype, start);
+        let (policy, unconfigured_name) = self.resolve_fast_client(client_addr.ip());
+        let client_name = policy
+            .as_deref()
+            .map(|p| p.client_name.as_str())
+            .or(unconfigured_name.as_deref());
+        let meta = FastLogMeta {
+            client_addr,
+            client_name,
+            profile_id: policy.as_deref().map(|p| p.profile_id.as_str()),
+            domain: clean_domain,
+            qtype,
+            start,
+        };
 
         if self.try_fast_acl(raw_query, &q, &meta, out) {
-            self.record_fast_latency(start);
             return UdpFastOutcome::Handled;
         }
 
@@ -91,17 +102,21 @@ impl DnsPipeline {
                     self.ede_enabled.load(Ordering::Relaxed),
                     out,
                 );
-                self.emit_log(
-                    &meta,
-                    QueryOutcome::Blocked,
-                    decision.matched_rule,
-                    decision.matched_list,
-                    None,
-                    rcode,
-                    extract_answer_summaries(out),
-                );
+                let elapsed_us = self.record_fast_latency(start);
+                if self.log_tx.is_some() {
+                    let summaries = extract_answer_summaries(out);
+                    self.emit_fast_log(
+                        &meta,
+                        QueryOutcome::Blocked,
+                        decision.matched_rule,
+                        decision.matched_list,
+                        None,
+                        rcode,
+                        &summaries,
+                        elapsed_us,
+                    );
+                }
                 self.finalize_udp_fast_out(client_addr.ip(), clean_domain, &q, out);
-                self.record_fast_latency(start);
                 return UdpFastOutcome::Handled;
             }
             FilterAction::Rewrite(_) => return UdpFastOutcome::NeedsAsync,
@@ -128,7 +143,6 @@ impl DnsPipeline {
             explicitly_allowed,
             out,
         ) {
-            self.record_fast_latency(start);
             return UdpFastOutcome::Handled;
         }
 
@@ -196,41 +210,30 @@ impl DnsPipeline {
     }
 
     #[inline]
-    fn record_fast_latency(&self, start: Instant) {
+    fn record_fast_latency(&self, start: Instant) -> u64 {
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.latency.record(elapsed_us);
+        elapsed_us
     }
 
-    fn build_fast_meta(
+    fn resolve_fast_client(
         &self,
-        client_addr: SocketAddr,
-        clean_domain: &str,
-        qtype: RecordType,
-        start: Instant,
-    ) -> (Option<Arc<ResolvedClientPolicy>>, LogMeta) {
-        let policy = self.match_client_policy(client_addr.ip(), None);
-        let client_name = match &policy {
-            Some(p) => Some(p.client_name.clone()),
-            None => self.resolve_unconfigured_client_name(client_addr.ip()).0,
+        client_ip: IpAddr,
+    ) -> (Option<Arc<ResolvedClientPolicy>>, Option<String>) {
+        let policy = self.match_client_policy(client_ip, None);
+        let unconfigured_name = if policy.is_none() {
+            self.resolve_unconfigured_client_name(client_ip).0
+        } else {
+            None
         };
-        let meta = LogMeta {
-            client_addr,
-            client_name,
-            client_id: None,
-            profile_id: policy.as_deref().map(|p| p.profile_id.clone()),
-            protocol: QueryProtocol::Udp,
-            domain: clean_domain.to_string(),
-            qtype,
-            start,
-        };
-        (policy, meta)
+        (policy, unconfigured_name)
     }
 
     fn try_fast_acl(
         &self,
         raw_query: &[u8],
         q: &FastQuery,
-        meta: &LogMeta,
+        meta: &FastLogMeta<'_>,
         out: &mut Vec<u8>,
     ) -> bool {
         let decision = self.acl.load().check(meta.client_addr.ip());
@@ -240,15 +243,19 @@ impl DnsPipeline {
             AclDecision::RateLimited => "rate_limit",
         };
         write_refused_wire_response(raw_query, q, out);
-        self.emit_log(
-            meta,
-            QueryOutcome::Blocked,
-            Some(format!("acl:{reason}")),
-            Some("acl".to_string()),
-            None,
-            "REFUSED",
-            Vec::new(),
-        );
+        let elapsed_us = self.record_fast_latency(meta.start);
+        if self.log_tx.is_some() {
+            self.emit_fast_log(
+                meta,
+                QueryOutcome::Blocked,
+                Some(format!("acl:{reason}")),
+                Some("acl".to_string()),
+                None,
+                "REFUSED",
+                &[],
+                elapsed_us,
+            );
+        }
         self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
         true
     }
@@ -258,7 +265,7 @@ impl DnsPipeline {
         clean_domain: &str,
         qtype: RecordType,
         client_ip: IpAddr,
-        meta: &LogMeta,
+        meta: &FastLogMeta<'_>,
         policy: Option<&ResolvedClientPolicy>,
     ) -> FilterDecision {
         let empty_tags: &[String] = &[];
@@ -267,7 +274,7 @@ impl DnsPipeline {
             qtype: Some(qtype),
             client_ip: Some(client_ip),
             client_id: None,
-            client_name: meta.client_name.as_deref(),
+            client_name: meta.client_name,
             client_tags: policy.map_or(empty_tags, |p| p.tags.as_slice()),
         };
         ClientRegistry::evaluate_domain_with_context(policy, &self.filter, &filter_ctx)
@@ -325,7 +332,7 @@ impl DnsPipeline {
         &self,
         raw_query: &[u8],
         q: &FastQuery,
-        meta: &LogMeta,
+        meta: &FastLogMeta<'_>,
         policy: Option<&ResolvedClientPolicy>,
         decision: &FilterDecision,
         blocking_disabled: bool,
@@ -336,7 +343,7 @@ impl DnsPipeline {
             Some(meta.client_addr.ip()),
             Some(QueryProtocol::Udp),
             policy,
-            &meta.domain,
+            meta.domain,
             meta.qtype,
         );
         if let Some(up) = route.upstream_policy.as_deref()
@@ -366,23 +373,31 @@ impl DnsPipeline {
             .unwrap_or_else(|| {
                 !route.is_local_route && self.dns_rebinding_protection.load(Ordering::Relaxed)
             });
-        let cache_key = CacheKey {
-            qname: q.qname_fqdn().to_string(),
-            qtype: q.qtype,
-            qclass: q.qclass,
-            ecs_subnet,
-            dnssec_do: false,
-            upstream_scope: route.cache_scope,
-        };
 
         let cache = self.cache.load();
-        let Some((entry, _is_stale, needs_refresh)) =
-            cache.get_entry_into(&cache_key, q.tx_id, out)
-        else {
+        let Some((entry, _is_stale, needs_refresh)) = cache.get_entry_into_parts_at(
+            q.qname_fqdn(),
+            q.qtype,
+            q.qclass,
+            ecs_subnet,
+            false,
+            route.cache_scope.as_deref(),
+            q.tx_id,
+            meta.start,
+            out,
+        ) else {
             return false;
         };
 
         if needs_refresh {
+            let cache_key = CacheKey {
+                qname: q.qname_fqdn().to_string(),
+                qtype: q.qtype,
+                qclass: q.qclass,
+                ecs_subnet,
+                dnssec_do: false,
+                upstream_scope: route.cache_scope.as_deref().map(str::to_string),
+            };
             self.trigger_fast_background_refresh(raw_query, ecs_subnet, &upstream, cache_key);
         }
 
@@ -406,15 +421,19 @@ impl DnsPipeline {
             return true;
         }
 
-        self.emit_log(
-            meta,
-            QueryOutcome::Cached,
-            decision.matched_rule.clone(),
-            decision.matched_list.clone(),
-            Some("cache".to_string()),
-            entry.rcode_str,
-            entry.answer_summaries.to_vec(),
-        );
+        let elapsed_us = self.record_fast_latency(meta.start);
+        if self.log_tx.is_some() {
+            self.emit_fast_log(
+                meta,
+                QueryOutcome::Cached,
+                decision.matched_rule.clone(),
+                decision.matched_list.clone(),
+                Some("cache"),
+                entry.rcode_str,
+                &entry.answer_summaries,
+                elapsed_us,
+            );
+        }
         self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
         true
     }
@@ -443,7 +462,7 @@ impl DnsPipeline {
         &self,
         raw_query: &[u8],
         q: &FastQuery,
-        meta: &LogMeta,
+        meta: &FastLogMeta<'_>,
         policy: Option<&ResolvedClientPolicy>,
         entry: &CachedEntry,
         blocking_disabled: bool,
@@ -464,15 +483,20 @@ impl DnsPipeline {
                 self.ede_enabled.load(Ordering::Relaxed),
                 out,
             );
-            self.emit_log(
-                meta,
-                QueryOutcome::Blocked,
-                Some("security:dns-rebinding".to_string()),
-                Some("security".to_string()),
-                Some("cache".to_string()),
-                rcode,
-                extract_answer_summaries(out),
-            );
+            let elapsed_us = self.record_fast_latency(meta.start);
+            if self.log_tx.is_some() {
+                let summaries = extract_answer_summaries(out);
+                self.emit_fast_log(
+                    meta,
+                    QueryOutcome::Blocked,
+                    Some("security:dns-rebinding".to_string()),
+                    Some("security".to_string()),
+                    Some("cache"),
+                    rcode,
+                    &summaries,
+                    elapsed_us,
+                );
+            }
             return true;
         }
 
@@ -487,7 +511,7 @@ impl DnsPipeline {
                     qtype: Some(meta.qtype),
                     client_ip: Some(meta.client_addr.ip()),
                     client_id: None,
-                    client_name: meta.client_name.as_deref(),
+                    client_name: meta.client_name,
                     client_tags: policy.map_or(empty_tags, |p| p.tags.as_slice()),
                 };
                 let dec = ClientRegistry::evaluate_domain_with_context(policy, &self.filter, &ctx);
@@ -499,18 +523,23 @@ impl DnsPipeline {
                         self.ede_enabled.load(Ordering::Relaxed),
                         out,
                     );
-                    let rule = dec
-                        .matched_rule
-                        .unwrap_or_else(|| format!("cname:{target}"));
-                    self.emit_log(
-                        meta,
-                        QueryOutcome::Blocked,
-                        Some(rule),
-                        dec.matched_list,
-                        Some("cache".to_string()),
-                        rcode,
-                        extract_answer_summaries(out),
-                    );
+                    let elapsed_us = self.record_fast_latency(meta.start);
+                    if self.log_tx.is_some() {
+                        let rule = dec
+                            .matched_rule
+                            .unwrap_or_else(|| format!("cname:{target}"));
+                        let summaries = extract_answer_summaries(out);
+                        self.emit_fast_log(
+                            meta,
+                            QueryOutcome::Blocked,
+                            Some(rule),
+                            dec.matched_list,
+                            Some("cache"),
+                            rcode,
+                            &summaries,
+                            elapsed_us,
+                        );
+                    }
                     return true;
                 }
             }

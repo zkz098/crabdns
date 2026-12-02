@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -142,7 +143,10 @@ pub fn validate_client_identifier(raw: &str) -> Result<ParsedClientIdentifier> {
     )?))
 }
 
+static NEXT_POLICY_UID: AtomicU64 = AtomicU64::new(1);
+
 pub struct ResolvedClientPolicy {
+    pub policy_uid: u64,
     pub profile_id: String,
     pub client_name: String,
     pub group_id: Option<String>,
@@ -157,7 +161,7 @@ pub struct ResolvedClientPolicy {
     pub group_filter: Option<Arc<FilterEngine>>,
     pub upstream_pool: Option<(String, Arc<UpstreamPool>)>,
     pub upstream_policy: Arc<CompiledUpstreamPolicy>,
-    pub upstream_policy_scope: Option<String>,
+    pub upstream_policy_scope: Option<Arc<str>>,
     pub tags: Vec<String>,
 }
 
@@ -423,12 +427,12 @@ fn build_resolved_policy(
     let (upstream_pool, final_compiled_policy, upstream_policy_scope) =
         if client.upstreams.is_empty() {
             let pool_opt = compiled_group.and_then(|cg| cg.upstream_pool.clone());
-            let policy_scope = if merged_upstream_policy.is_empty() {
+            let policy_scope: Option<Arc<str>> = if merged_upstream_policy.is_empty() {
                 None
             } else if client.upstream_policy.is_empty() {
-                group_ref.map(|g| format!("group:{}", g.id))
+                group_ref.map(|g| Arc::from(format!("group:{}", g.id)))
             } else {
-                Some(format!("client:{}", client.id))
+                Some(Arc::from(format!("client:{}", client.id)))
             };
             (pool_opt, Arc::new(compiled_policy_only), policy_scope)
         } else {
@@ -439,7 +443,7 @@ fn build_resolved_policy(
                 strategy,
                 bootstrap_dns,
             )?;
-            let scope = Some(format!("client:{}", client.id));
+            let scope = Some(Arc::from(format!("client:{}", client.id)));
             (
                 Some((format!("client:{}", client.id), resolved.pool)),
                 resolved.policy,
@@ -448,6 +452,7 @@ fn build_resolved_policy(
         };
 
     Ok(Arc::new(ResolvedClientPolicy {
+        policy_uid: NEXT_POLICY_UID.fetch_add(1, Ordering::Relaxed),
         profile_id: client.id.clone(),
         client_name: client.name.clone(),
         group_id: group_ref.map(|g| g.id.clone()),
