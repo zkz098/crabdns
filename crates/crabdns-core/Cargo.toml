@@ -8,10 +8,14 @@ repository.workspace = true
 [lib]
 bench = false
 
+[features]
+loom = ["dep:loom"]
+
 [lints]
 workspace = true
 
 [dependencies]
+loom = { version = "0.7", optional = true }
 arc-swap.workspace = true
 aws-lc-rs.workspace = true
 bytes.workspace = true

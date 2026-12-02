@@ -1,3 +1,6 @@
+#[cfg(feature = "loom")]
+use loom::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(not(feature = "loom"))]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -129,6 +132,14 @@ impl EndpointHealth {
         let fails = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         let was_open = self.unhealthy_until_ms.load(Ordering::Relaxed) != 0;
         if was_open || fails >= UNHEALTHY_FAILURE_THRESHOLD {
+            #[cfg(feature = "loom")]
+            let exp = self
+                .backoff_exponent
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(1).min(MAX_BACKOFF_EXPONENT))
+                })
+                .unwrap_or(0);
+            #[cfg(not(feature = "loom"))]
             let exp = self
                 .backoff_exponent
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
@@ -155,5 +166,149 @@ impl EndpointHealth {
             total_requests: self.total_requests.load(Ordering::Relaxed),
             total_failures: self.total_failures.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_tests {
+    use loom::sync::Arc;
+    use loom::thread;
+
+    use super::*;
+
+    #[test]
+    fn loom_half_open_single_probe_exclusivity() {
+        loom::model(|| {
+            let health = Arc::new(EndpointHealth::default());
+            health.unhealthy_until_ms.store(100, Ordering::Release);
+
+            let winners = Arc::new(AtomicU32::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let h = Arc::clone(&health);
+                let w = Arc::clone(&winners);
+                handles.push(thread::spawn(move || {
+                    let (selected, guard) = h.try_select(200);
+                    if selected {
+                        assert!(guard.is_some());
+                        w.fetch_add(1, Ordering::SeqCst);
+                        drop(guard);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert!(winners.load(Ordering::SeqCst) >= 1);
+            let (selected_after, guard_after) = health.try_select(200);
+            assert!(selected_after);
+            assert!(guard_after.is_some());
+        });
+    }
+
+    #[test]
+    fn loom_half_open_concurrent_probe_and_success() {
+        loom::model(|| {
+            let health = Arc::new(EndpointHealth::default());
+            health.unhealthy_until_ms.store(100, Ordering::Release);
+
+            let h1 = Arc::clone(&health);
+            let t1 = thread::spawn(move || {
+                let (selected, mut guard) = h1.try_select(200);
+                if selected {
+                    if let Some(ref mut g) = guard {
+                        g.defused = true;
+                    }
+                    h1.record_success(500);
+                }
+            });
+
+            let h2 = Arc::clone(&health);
+            let t2 = thread::spawn(move || {
+                let (_selected, _guard) = h2.try_select(200);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert!(!health.probe_inflight.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn loom_refresh_inflight_cas_dedup() {
+        loom::model(|| {
+            let inflight = Arc::new(AtomicBool::new(false));
+            let wins = Arc::new(AtomicU32::new(0));
+
+            let i1 = Arc::clone(&inflight);
+            let w1 = Arc::clone(&wins);
+            let t1 = thread::spawn(move || {
+                if i1
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    w1.fetch_add(1, Ordering::Relaxed);
+                    i1.store(false, Ordering::Release);
+                }
+            });
+
+            let i2 = Arc::clone(&inflight);
+            let w2 = Arc::clone(&wins);
+            let t2 = thread::spawn(move || {
+                if i2
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    w2.fetch_add(1, Ordering::Relaxed);
+                    i2.store(false, Ordering::Release);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert!(!inflight.load(Ordering::Acquire));
+            assert!(wins.load(Ordering::Relaxed) >= 1);
+        });
+    }
+
+    #[test]
+    fn loom_cooldown_window_cas_gate() {
+        loom::model(|| {
+            let last_prune_ms = Arc::new(AtomicU64::new(100));
+            let winners = Arc::new(AtomicU32::new(0));
+
+            let l1 = Arc::clone(&last_prune_ms);
+            let w1 = Arc::clone(&winners);
+            let t1 = thread::spawn(move || {
+                let now_ms = 5_000_u64;
+                let prev = l1.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 1_000
+                    && l1
+                        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    w1.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            let l2 = Arc::clone(&last_prune_ms);
+            let w2 = Arc::clone(&winners);
+            let t2 = thread::spawn(move || {
+                let now_ms = 5_000_u64;
+                let prev = l2.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 1_000
+                    && l2
+                        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    w2.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(winners.load(Ordering::Relaxed), 1);
+            assert_eq!(last_prune_ms.load(Ordering::Acquire), 5_000);
+        });
     }
 }

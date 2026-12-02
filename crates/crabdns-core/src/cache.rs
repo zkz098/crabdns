@@ -439,12 +439,14 @@ impl DnsCache {
         Some(out)
     }
 
+    #[allow(clippy::needless_pass_by_value)]
     pub fn insert(&self, key: CacheKey, wire_bytes: Vec<u8>, ttl_secs: u32) {
         let meta = extract_cached_meta(&wire_bytes);
-        self.insert_with_meta(key, wire_bytes, meta, ttl_secs);
+        self.insert_with_meta(&key, wire_bytes, meta, ttl_secs);
     }
 
     /// Inserts an entry reusing an already-parsed `Message` to avoid double-parsing `wire_bytes`.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn insert_with_msg(
         &self,
         key: CacheKey,
@@ -453,12 +455,12 @@ impl DnsCache {
         ttl_secs: u32,
     ) {
         let meta = extract_cached_meta_msg(&wire_bytes, msg);
-        self.insert_with_meta(key, wire_bytes, meta, ttl_secs);
+        self.insert_with_meta(&key, wire_bytes, meta, ttl_secs);
     }
 
     fn insert_with_meta(
         &self,
-        key: CacheKey,
+        key: &CacheKey,
         wire_bytes: Vec<u8>,
         meta: ExtractedMeta,
         ttl_secs: u32,
@@ -467,7 +469,7 @@ impl DnsCache {
         let ttl_offsets: Box<[(usize, u32)]> =
             scan_rr_ttl_offsets(&wire_bytes, self.min_ttl_secs, clamped_ttl).into_boxed_slice();
         self.inner.insert(
-            InternalCacheKey::from_cache_key(&key),
+            InternalCacheKey::from_cache_key(key),
             Arc::new(CachedEntry {
                 wire_bytes: wire_bytes.into_boxed_slice(),
                 inserted_at: Instant::now(),

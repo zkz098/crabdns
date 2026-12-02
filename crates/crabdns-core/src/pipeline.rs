@@ -45,6 +45,9 @@ pub(crate) use crate::pipeline_types::{
     MAX_BG_REFRESHES, QueryLatencyHistogram, ServerRuntimeCounters,
 };
 
+type SplitClientPolicyCache =
+    DashMap<(u64, u64), (Arc<CompiledUpstreamPolicy>, Arc<str>), RandomState>;
+
 pub struct DnsPipeline {
     pub(crate) filter: Arc<FilterEngine>,
     pub(crate) cache: ArcSwap<DnsCache>,
@@ -52,8 +55,7 @@ pub struct DnsPipeline {
     pub(crate) upstream_groups: ArcSwap<UpstreamGroupRegistry>,
     pub(crate) split_router: ArcSwap<SplitUpstreamRouter>,
     pub(crate) split_dns_before_client_upstreams: AtomicBool,
-    pub(crate) split_client_policy_cache:
-        DashMap<(u64, u64), (Arc<CompiledUpstreamPolicy>, Arc<str>), RandomState>,
+    pub(crate) split_client_policy_cache: SplitClientPolicyCache,
     pub(crate) acl: ArcSwap<AccessController>,
     pub(crate) trusted_forwarders: ArcSwap<Vec<IpNet>>,
     pub(crate) clients: ArcSwap<ClientRegistry>,

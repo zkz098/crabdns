@@ -127,7 +127,405 @@ pub(crate) fn bind_udp_sockets(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod udp_batch {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    use std::os::fd::RawFd;
+
+    use crabdns_core::{DnsPipeline, UdpFastOutcome};
+
+    pub const BATCH_SIZE: usize = 32;
+    const BUF_CAP: usize = 4096;
+
+    pub struct UdpBatchBuffers {
+        recv_bufs: Box<[Vec<u8>]>,
+        recv_iov: [libc::iovec; BATCH_SIZE],
+        recv_addrs: [libc::sockaddr_storage; BATCH_SIZE],
+        recv_hdrs: [libc::mmsghdr; BATCH_SIZE],
+        pub send_bufs: Box<[Vec<u8>]>,
+        send_iov: [libc::iovec; BATCH_SIZE],
+        send_addrs: [libc::sockaddr_storage; BATCH_SIZE],
+        send_hdrs: [libc::mmsghdr; BATCH_SIZE],
+        pub send_peers: [SocketAddr; BATCH_SIZE],
+    }
+
+    // SAFETY: `UdpBatchBuffers` owns all backing buffers (`recv_bufs`, `send_bufs`) and only
+    // writes raw pointers into `iovec`/`mmsghdr` transiently inside synchronous `recv_batch` and
+    // `send_batch` calls that complete before returning.
+    unsafe impl Send for UdpBatchBuffers {}
+
+    impl UdpBatchBuffers {
+        pub fn new() -> Self {
+            let mut recv_bufs: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_| vec![0_u8; BUF_CAP]).collect();
+            let send_bufs: Vec<Vec<u8>> = (0..BATCH_SIZE)
+                .map(|_| Vec::with_capacity(512))
+                .collect();
+            // SAFETY: C POD structs (`iovec`, `sockaddr_storage`, `mmsghdr`) are valid when zero-initialized.
+            let mut recv_iov: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let recv_addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let recv_hdrs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let send_iov: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let send_addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let send_hdrs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let zero_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+
+            for i in 0..BATCH_SIZE {
+                recv_iov[i].iov_base = recv_bufs[i].as_mut_ptr().cast();
+                recv_iov[i].iov_len = BUF_CAP;
+            }
+
+            Self {
+                recv_bufs: recv_bufs.into_boxed_slice(),
+                recv_iov,
+                recv_addrs,
+                recv_hdrs,
+                send_bufs: send_bufs.into_boxed_slice(),
+                send_iov,
+                send_addrs,
+                send_hdrs,
+                send_peers: [zero_peer; BATCH_SIZE],
+            }
+        }
+
+        pub fn prepare_recv_headers(&mut self) {
+            for i in 0..BATCH_SIZE {
+                self.recv_hdrs[i].msg_hdr.msg_name = (&raw mut self.recv_addrs[i]).cast();
+                self.recv_hdrs[i].msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                self.recv_hdrs[i].msg_hdr.msg_iov = &raw mut self.recv_iov[i];
+                self.recv_hdrs[i].msg_hdr.msg_iovlen = 1;
+                self.recv_hdrs[i].msg_hdr.msg_control = std::ptr::null_mut();
+                self.recv_hdrs[i].msg_hdr.msg_controllen = 0;
+                self.recv_hdrs[i].msg_hdr.msg_flags = 0;
+                self.recv_hdrs[i].msg_len = 0;
+            }
+        }
+
+        pub fn recv_batch(&mut self, fd: RawFd) -> std::io::Result<usize> {
+            self.prepare_recv_headers();
+            // SAFETY: `fd` is a valid non-blocking UDP socket fd; `recv_hdrs` points to owned
+            // `recv_addrs` and `recv_iov` (which points to owned `recv_bufs` of length `BUF_CAP`).
+            let n = unsafe {
+                libc::recvmmsg(
+                    fd,
+                    self.recv_hdrs.as_mut_ptr(),
+                    BATCH_SIZE as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(usize::try_from(n).unwrap_or(0))
+        }
+
+        #[inline]
+        pub fn recv_packet_parts(&self, idx: usize) -> Option<(usize, SocketAddr)> {
+            let len = (self.recv_hdrs[idx].msg_len as usize).min(BUF_CAP);
+            let addr = storage_to_socket_addr(&self.recv_addrs[idx])?;
+            Some((len, addr))
+        }
+
+        #[inline]
+        pub fn handle_fast(
+            &mut self,
+            idx: usize,
+            len: usize,
+            peer: SocketAddr,
+            send_idx: usize,
+            pipeline: &DnsPipeline,
+        ) -> UdpFastOutcome {
+            let pkt = &self.recv_bufs[idx][..len];
+            let out = &mut self.send_bufs[send_idx];
+            pipeline.try_handle_udp_fast(pkt, peer, out)
+        }
+
+        #[inline]
+        pub fn copy_packet(&self, idx: usize, len: usize) -> Vec<u8> {
+            self.recv_bufs[idx][..len].to_vec()
+        }
+
+        pub fn prepare_send_headers(&mut self, count: usize) {
+            for i in 0..count {
+                let len = write_socket_addr_to_storage(self.send_peers[i], &mut self.send_addrs[i]);
+                self.send_iov[i].iov_base = self.send_bufs[i].as_mut_ptr().cast();
+                self.send_iov[i].iov_len = self.send_bufs[i].len();
+                self.send_hdrs[i].msg_hdr.msg_name = (&raw mut self.send_addrs[i]).cast();
+                self.send_hdrs[i].msg_hdr.msg_namelen = len;
+                self.send_hdrs[i].msg_hdr.msg_iov = &raw mut self.send_iov[i];
+                self.send_hdrs[i].msg_hdr.msg_iovlen = 1;
+                self.send_hdrs[i].msg_hdr.msg_control = std::ptr::null_mut();
+                self.send_hdrs[i].msg_hdr.msg_controllen = 0;
+                self.send_hdrs[i].msg_hdr.msg_flags = 0;
+                self.send_hdrs[i].msg_len = 0;
+            }
+        }
+
+        pub fn send_batch(&mut self, fd: RawFd, count: usize) -> std::io::Result<usize> {
+            self.prepare_send_headers(count);
+            // SAFETY: `fd` is a valid UDP socket fd; `send_hdrs[..count]` points to owned
+            // `send_addrs[..count]` and `send_iov[..count]` (pointing to `send_bufs[..count]`).
+            let n = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    self.send_hdrs.as_mut_ptr(),
+                    count as libc::c_uint,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(usize::try_from(n).unwrap_or(0))
+        }
+    }
+
+    fn storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+        match i32::from(storage.ss_family) {
+            libc::AF_INET => {
+                // SAFETY: `ss_family == AF_INET` guarantees the storage holds a `sockaddr_in`.
+                let sa: libc::sockaddr_in = unsafe {
+                    std::ptr::read_unaligned((&raw const *storage).cast())
+                };
+                let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
+                let port = u16::from_be(sa.sin_port);
+                Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+            }
+            libc::AF_INET6 => {
+                // SAFETY: `ss_family == AF_INET6` guarantees the storage holds a `sockaddr_in6`.
+                let sa: libc::sockaddr_in6 = unsafe {
+                    std::ptr::read_unaligned((&raw const *storage).cast())
+                };
+                let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+                let port = u16::from_be(sa.sin6_port);
+                Some(SocketAddr::V6(SocketAddrV6::new(
+                    ip,
+                    port,
+                    sa.sin6_flowinfo,
+                    sa.sin6_scope_id,
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    fn write_socket_addr_to_storage(
+        addr: SocketAddr,
+        storage: &mut libc::sockaddr_storage,
+    ) -> libc::socklen_t {
+        // SAFETY: `storage` is a valid mutable `sockaddr_storage` reference.
+        unsafe {
+            std::ptr::write_bytes(storage, 0, 1);
+        }
+        match addr {
+            SocketAddr::V4(v4) => {
+                let sa = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as libc::sa_family_t,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes(v4.ip().octets()),
+                    },
+                    sin_zero: [0; 8],
+                };
+                // SAFETY: `sockaddr_storage` is at least as large as `sockaddr_in`.
+                unsafe {
+                    std::ptr::write_unaligned((&raw mut *storage).cast(), sa);
+                }
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+            }
+            SocketAddr::V6(v6) => {
+                let sa = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as libc::sa_family_t,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: v6.ip().octets(),
+                    },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                // SAFETY: `sockaddr_storage` is at least as large as `sockaddr_in6`.
+                unsafe {
+                    std::ptr::write_unaligned((&raw mut *storage).cast(), sa);
+                }
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_sockaddr_storage_roundtrip_v4_v6() {
+            // SAFETY: zeroed `sockaddr_storage` is valid POD.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+
+            let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 5353));
+            let len4 = write_socket_addr_to_storage(v4, &mut storage);
+            assert_eq!(len4 as usize, std::mem::size_of::<libc::sockaddr_in>());
+            assert_eq!(storage_to_socket_addr(&storage), Some(v4));
+
+            let v6 = SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                853,
+                0x1234,
+                7,
+            ));
+            let len6 = write_socket_addr_to_storage(v6, &mut storage);
+            assert_eq!(len6 as usize, std::mem::size_of::<libc::sockaddr_in6>());
+            assert_eq!(storage_to_socket_addr(&storage), Some(v6));
+
+            storage.ss_family = libc::AF_UNSPEC as libc::sa_family_t;
+            assert_eq!(storage_to_socket_addr(&storage), None);
+        }
+
+        #[test]
+        fn test_udp_batch_prepare_headers_and_iov_miri() {
+            let mut batch = UdpBatchBuffers::new();
+            batch.prepare_recv_headers();
+
+            // Simulate kernel writing 12 bytes from an IPv4 peer into slot 0 and 16 bytes from IPv6 into slot 1.
+            let peer0 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001));
+            let peer1 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 40002, 0, 0));
+            write_socket_addr_to_storage(peer0, &mut batch.recv_addrs[0]);
+            write_socket_addr_to_storage(peer1, &mut batch.recv_addrs[1]);
+            batch.recv_bufs[0][..12].copy_from_slice(&[0xAB; 12]);
+            batch.recv_bufs[1][..16].copy_from_slice(&[0xCD; 16]);
+            batch.recv_hdrs[0].msg_len = 12;
+            batch.recv_hdrs[1].msg_len = 16;
+
+            assert_eq!(batch.recv_packet_parts(0), Some((12, peer0)));
+            assert_eq!(batch.recv_packet_parts(1), Some((16, peer1)));
+            assert_eq!(batch.copy_packet(0, 12), vec![0xAB; 12]);
+            assert_eq!(batch.copy_packet(1, 16), vec![0xCD; 16]);
+
+            // Prepare 2 outbound responses and verify iov/name pointers.
+            batch.send_bufs[0].extend_from_slice(b"resp0");
+            batch.send_bufs[1].extend_from_slice(b"resp11");
+            batch.send_peers[0] = peer0;
+            batch.send_peers[1] = peer1;
+            batch.prepare_send_headers(2);
+
+            assert_eq!(batch.send_iov[0].iov_len, 5);
+            assert_eq!(batch.send_iov[1].iov_len, 6);
+            assert_eq!(
+                storage_to_socket_addr(&batch.send_addrs[0]),
+                Some(peer0)
+            );
+            assert_eq!(
+                storage_to_socket_addr(&batch.send_addrs[1]),
+                Some(peer1)
+            );
+        }
+    }
+}
+
 pub(crate) async fn run_udp_server(
+    socket: Arc<UdpSocket>,
+    pipeline: Arc<DnsPipeline>,
+    limiter: Arc<Semaphore>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        run_udp_server_batched(socket, pipeline, limiter, shutdown_rx).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_udp_server_single(socket, pipeline, limiter, shutdown_rx).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_udp_server_batched(
+    socket: Arc<UdpSocket>,
+    pipeline: Arc<DnsPipeline>,
+    limiter: Arc<Semaphore>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    use std::os::fd::AsRawFd;
+
+    let mut batch = udp_batch::UdpBatchBuffers::new();
+    let mut tasks = JoinSet::new();
+    let fd = socket.as_raw_fd();
+    loop {
+        tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            ready = socket.readable() => {
+                if let Err(err) = ready {
+                    tracing::warn!(error = %err, "UDP DNS readable error; backing off");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                let count = match socket.try_io(tokio::io::Interest::READABLE, || batch.recv_batch(fd)) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "UDP DNS recvmmsg error; backing off");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let mut send_count = 0_usize;
+                for i in 0..count {
+                    let Some((len, peer)) = batch.recv_packet_parts(i) else {
+                        continue;
+                    };
+                    if batch.handle_fast(i, len, peer, send_count, &pipeline)
+                        == UdpFastOutcome::Handled
+                    {
+                        if !batch.send_bufs[send_count].is_empty() {
+                            batch.send_peers[send_count] = peer;
+                            send_count += 1;
+                        }
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&limiter).try_acquire_owned() else {
+                        pipeline.record_udp_dropped();
+                        tracing::warn!(peer = %peer, "UDP DNS query dropped: max inflight reached");
+                        continue;
+                    };
+                    let packet = batch.copy_packet(i, len);
+                    let sock = Arc::clone(&socket);
+                    let pipe = Arc::clone(&pipeline);
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        match pipe.handle_packet(&packet, peer).await {
+                            Ok(resp) => {
+                                if !resp.is_empty() {
+                                    let _ = sock.send_to(&resp, peer).await;
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(peer = %peer, error = %err, "failed to handle UDP DNS query");
+                            }
+                        }
+                    });
+                }
+                if send_count > 0 {
+                    let sent = socket
+                        .try_io(tokio::io::Interest::WRITABLE, || batch.send_batch(fd, send_count))
+                        .unwrap_or(0);
+                    for i in sent..send_count {
+                        let _ = socket.send_to(&batch.send_bufs[i], batch.send_peers[i]).await;
+                    }
+                }
+            }
+        }
+    }
+    drain_join_set(&mut tasks, GRACEFUL_DRAIN_TIMEOUT).await;
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_udp_server_single(
     socket: Arc<UdpSocket>,
     pipeline: Arc<DnsPipeline>,
     limiter: Arc<Semaphore>,
