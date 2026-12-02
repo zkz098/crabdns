@@ -310,6 +310,7 @@ impl ClientRegistry {
         client_id: Option<&str>,
         mac: Option<&str>,
     ) -> Option<Arc<ResolvedClientPolicy>> {
+        let ip = crate::normalize_ip(ip);
         if let Some(cid) = client_id
             && let Some(policy) = self.match_client_id(cid)
         {
@@ -569,7 +570,7 @@ async fn resolve_ptr_name(ip: IpAddr, upstream: &UpstreamPool) -> Option<String>
 }
 
 pub fn ip_to_ptr_domain(ip: IpAddr) -> String {
-    match ip {
+    match crate::normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let [a, b, c, d] = v4.octets();
             format!("{d}.{c}.{b}.{a}.in-addr.arpa")
@@ -612,6 +613,10 @@ mod tests {
 
         assert_eq!(
             ip_to_ptr_domain("192.168.1.50".parse().unwrap()),
+            "50.1.168.192.in-addr.arpa"
+        );
+        assert_eq!(
+            ip_to_ptr_domain("::ffff:192.168.1.50".parse().unwrap()),
             "50.1.168.192.in-addr.arpa"
         );
         assert_eq!(

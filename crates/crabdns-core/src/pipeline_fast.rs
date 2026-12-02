@@ -44,6 +44,7 @@ impl DnsPipeline {
         client_addr: SocketAddr,
         out: &mut Vec<u8>,
     ) -> UdpFastOutcome {
+        let client_addr = crate::normalize_socket_addr(client_addr);
         if self.fast_path_bypassed() || self.is_trusted_forwarder(client_addr.ip()) {
             return UdpFastOutcome::NeedsAsync;
         }

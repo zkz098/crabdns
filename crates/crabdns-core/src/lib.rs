@@ -101,3 +101,21 @@ pub use upstream::{UpstreamPool, UpstreamStatus};
 pub use upstream_groups::UpstreamGroupRegistry;
 pub use upstream_probe::{UpstreamCapabilities, UpstreamProtocol, probe_upstreams};
 pub use wire::build_raw_formerr;
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical IPv4 form.
+#[must_use]
+pub const fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+    }
+}
+
+/// Normalizes the IP address inside a [`std::net::SocketAddr`] using [`normalize_ip`].
+#[must_use]
+pub const fn normalize_socket_addr(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(normalize_ip(addr.ip()), addr.port())
+}

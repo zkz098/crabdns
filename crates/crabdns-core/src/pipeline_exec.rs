@@ -61,8 +61,9 @@ impl DnsPipeline {
     pub async fn handle_packet_with_context(
         &self,
         raw_query: &[u8],
-        ctx: QueryContext,
+        mut ctx: QueryContext,
     ) -> Result<Vec<u8>> {
+        ctx.client_addr = crate::normalize_socket_addr(ctx.client_addr);
         let start = Instant::now();
         let _latency_recorder = LatencyRecorder {
             hist: &self.latency,
@@ -83,7 +84,8 @@ impl DnsPipeline {
         let peer_ip = ctx.client_addr.ip();
         let (edns_mac, effective_ctx) = if self.is_trusted_forwarder(peer_ip) {
             let mac = extract_edns_mac(&request);
-            let client_ip = extract_edns_client_ip(&request).unwrap_or(peer_ip);
+            let client_ip = extract_edns_client_ip(&request)
+                .map_or(peer_ip, crate::normalize_ip);
             (
                 mac,
                 QueryContext {

@@ -11,7 +11,9 @@ pub fn extract_client_ip(
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> IpAddr {
-    let direct_ip = connect_info.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |Extension(ci)| ci.0.ip());
+    let direct_ip = connect_info.map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |Extension(ci)| {
+        crabdns_core::normalize_ip(ci.0.ip())
+    });
     if trusted_proxies.is_empty() {
         return direct_ip;
     }
@@ -27,6 +29,7 @@ pub fn extract_client_ip(
         let mut parsed: Vec<IpAddr> = xff
             .split(',')
             .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .map(crabdns_core::normalize_ip)
             .collect();
         if !parsed.is_empty() {
             // Walk from right to left and return the first untrusted hop.
@@ -43,7 +46,7 @@ pub fn extract_client_ip(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
     {
-        return real_ip;
+        return crabdns_core::normalize_ip(real_ip);
     }
 
     direct_ip
@@ -95,6 +98,16 @@ mod tests {
         assert_eq!(
             extract_client_ip(ci, &real_headers, &trusted),
             "198.51.100.44".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_extract_client_ip_normalizes_ipv4_mapped_v6() {
+        let mapped: SocketAddr = "[::ffff:192.168.100.143]:5353".parse().unwrap();
+        let headers = HeaderMap::new();
+        assert_eq!(
+            extract_client_ip(Some(Extension(ConnectInfo(mapped))), &headers, &[]),
+            "192.168.100.143".parse::<IpAddr>().unwrap()
         );
     }
 }
