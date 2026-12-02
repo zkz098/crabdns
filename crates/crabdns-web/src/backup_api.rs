@@ -757,8 +757,7 @@ pub async fn import_backup(
 
     let storage = Arc::clone(&state.app.storage);
     let to_save_cfg = next.clone();
-    let custom_rules = backup.custom_rules;
-    let custom_rules_enabled = backup.custom_rules_enabled;
+    let (custom_rules, custom_rules_enabled) = (backup.custom_rules, backup.custom_rules_enabled);
     tokio::task::spawn_blocking(move || -> crabdns_storage::Result<()> {
         storage.save_config(&to_save_cfg.runtime)?;
         let _ = storage.record_config_snapshot(&to_save_cfg, "backup_import");

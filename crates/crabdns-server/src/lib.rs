@@ -23,6 +23,7 @@ mod dot;
 mod listeners;
 mod split_dns_watch;
 mod tasks;
+mod tasks_cf_cdn;
 mod tls;
 
 pub(crate) use listeners::{
@@ -375,37 +376,6 @@ async fn start_dot_listener(
     Ok((Some(bound_dot), Some(task)))
 }
 
-fn start_doq_listener(
-    config: &Arc<ArcSwap<Config>>,
-    pipeline: &Arc<DnsPipeline>,
-    tls_manager: &Arc<tls::TlsManager>,
-    max_connections: usize,
-    idle_timeout: Duration,
-    shutdown_rx: &watch::Receiver<bool>,
-) -> anyhow::Result<(Option<SocketAddr>, Option<JoinHandle<()>>)> {
-    let cfg = config.load_full();
-    let (Some(addr), Some(cert_p), Some(key_p)) = (
-        cfg.bootstrap.listen_doq,
-        cfg.tls_cert_path.as_deref(),
-        cfg.tls_key_path.as_deref(),
-    ) else {
-        return Ok((None, None));
-    };
-    let quic_cfg = doq::build_doq_server_config(cert_p, key_p, idle_timeout)?;
-    let endpoint = doq::bind_doq_endpoint(addr, quic_cfg)?;
-    let bound = endpoint.local_addr()?;
-    tls_manager.set_doq_endpoint(Some(endpoint.clone()));
-    let task = tokio::spawn(doq::run_doq_server(
-        endpoint,
-        Arc::clone(config),
-        Arc::clone(pipeline),
-        max_connections,
-        idle_timeout,
-        shutdown_rx.clone(),
-    ));
-    Ok((Some(bound), Some(task)))
-}
-
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn start_web_and_tls(
     config: &Arc<ArcSwap<Config>>,
@@ -430,14 +400,20 @@ async fn start_web_and_tls(
     )
     .await?;
 
-    let (quic_addr, quic_task) = start_doq_listener(
+    let started_doq = doq::start_doq_listener(
         config,
         pipeline,
-        tls_manager,
         tcp_max_connections,
         tcp_idle_timeout,
         shutdown_rx,
     )?;
+    let (quic_addr, quic_task) = match started_doq {
+        Some(d) => {
+            tls_manager.set_doq_endpoint(Some(d.endpoint));
+            (Some(d.addr), Some(d.task))
+        }
+        None => (None, None),
+    };
 
     let (doh3_addr, doh3_ep, doh3_task) = doh3::start_doh3_listener(
         config,
@@ -731,10 +707,12 @@ pub async fn spawn_server(mut config: Config) -> anyhow::Result<RunningServer> {
     let udp_tasks = udp_sockets
         .into_iter()
         .map(|sock| {
-            let udp_pipeline = Arc::clone(&pipeline);
-            let limiter = Arc::clone(&udp_limiter);
-            let rx = shutdown_rx.clone();
-            tokio::spawn(run_udp_server(sock, udp_pipeline, limiter, rx))
+            tokio::spawn(run_udp_server(
+                sock,
+                Arc::clone(&pipeline),
+                Arc::clone(&udp_limiter),
+                shutdown_rx.clone(),
+            ))
         })
         .collect();
 

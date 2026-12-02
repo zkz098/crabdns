@@ -11,12 +11,51 @@ use rustls::ServerConfig as RustlsServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::dot::extract_sni_client_id;
 use crate::{GRACEFUL_DRAIN_TIMEOUT, IpConnLimiter, drain_join_set};
 
 const MAX_DOQ_STREAMS_PER_CONN: usize = 32;
+
+pub(crate) struct StartedDoq {
+    pub addr: SocketAddr,
+    pub task: JoinHandle<()>,
+    pub endpoint: Endpoint,
+}
+
+pub(crate) fn start_doq_listener(
+    config: &Arc<ArcSwap<Config>>,
+    pipeline: &Arc<DnsPipeline>,
+    max_connections: usize,
+    idle_timeout: Duration,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> anyhow::Result<Option<StartedDoq>> {
+    let cfg = config.load_full();
+    let (Some(addr), Some(cert_p), Some(key_p)) = (
+        cfg.bootstrap.listen_doq,
+        cfg.tls_cert_path.as_deref(),
+        cfg.tls_key_path.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let quic_cfg = build_doq_server_config(cert_p, key_p, idle_timeout)?;
+    let endpoint = bind_doq_endpoint(addr, quic_cfg)?;
+    let bound = endpoint.local_addr()?;
+    let task = tokio::spawn(run_doq_server(
+        endpoint.clone(),
+        Arc::clone(config),
+        Arc::clone(pipeline),
+        max_connections,
+        idle_timeout,
+        shutdown_rx.clone(),
+    ));
+    Ok(Some(StartedDoq {
+        addr: bound,
+        task,
+        endpoint,
+    }))
+}
 
 pub fn build_doq_server_config(
     cert_path: &Path,
