@@ -122,6 +122,18 @@ pub struct RecursiveConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub deny_answers: Option<Vec<String>>,
+    /// Enable RFC 8806 local root zone serving & unknown-TLD NXDOMAIN synthesis (default: true when recursive enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_root_zone: Option<bool>,
+    /// Enable RFC 8198 aggressive DNSSEC NSEC negative caching (default: true when DNSSEC is enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub aggressive_nsec: Option<bool>,
+    /// Custom URL for fetching the RFC 8806 root zone file (defaults to `InterNIC` `root.zone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub root_zone_url: Option<String>,
 }
 
 impl Default for RecursiveConfig {
@@ -144,6 +156,9 @@ impl Default for RecursiveConfig {
             allow_server: None,
             deny_server: None,
             deny_answers: None,
+            local_root_zone: None,
+            aggressive_nsec: None,
+            root_zone_url: None,
         }
     }
 }

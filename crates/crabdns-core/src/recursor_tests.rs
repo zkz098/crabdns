@@ -23,6 +23,7 @@ fn test_builtin_recursor_initializes() {
         allow_server: None,
         deny_server: Some(vec!["192.0.2.0/24".to_string()]),
         deny_answers: Some(vec!["198.51.100.0/24".to_string()]),
+        ..RecursiveConfig::default()
     };
     let recursor = BuiltinRecursor::new(&cfg, 5000).expect("recursor should initialize");
     assert!(!recursor.is_ipv6_active());

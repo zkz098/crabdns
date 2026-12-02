@@ -712,6 +712,10 @@ fn apply_pipeline_and_cache_updates(
     pipe.set_rdns_enabled(next.rdns_enabled);
     pipe.set_safesearch(next.safesearch.clone());
     pipe.set_blocked_services(next.blocked_services.clone());
+    pipe.set_local_root_enabled(
+        next.recursive.enabled && next.recursive.local_root_zone.unwrap_or(true),
+    );
+    pipe.set_aggressive_nsec_enabled(next.recursive.aggressive_nsec.unwrap_or(true));
     match next_recursor {
         RecursorUpdate::Unchanged => {}
         RecursorUpdate::Disable => pipe.swap_recursor(None),

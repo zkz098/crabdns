@@ -27,8 +27,10 @@ use crate::filter::{FilterDecision, FilterEngine};
 use crate::filter_rules::FilterQueryContext;
 use crate::lan::{DdrConfig, HostsTable, PrivatePtrRouter};
 use crate::llmnr::LlmnrNameResolver;
+use crate::local_root::LocalRootZone;
 use crate::mdns::MdnsNameResolver;
 use crate::neighbor::NeighborTable;
+use crate::nsec_cache::AggressiveNsecCache;
 use crate::recursor::BuiltinRecursor;
 use crate::rrl::{ResponseRateLimiter, RrlConfig};
 use crate::safesearch::SafeSearchConfig;
@@ -106,6 +108,10 @@ pub struct DnsPipeline {
     pub(crate) max_udp_payload_size: AtomicU16,
     pub(crate) rrl: ResponseRateLimiter,
     pub(crate) recursor: ArcSwapOption<BuiltinRecursor>,
+    pub(crate) local_root: ArcSwapOption<LocalRootZone>,
+    pub(crate) local_root_enabled: AtomicBool,
+    pub(crate) nsec_cache: Arc<AggressiveNsecCache>,
+    pub(crate) aggressive_nsec_enabled: AtomicBool,
     pub(crate) acme_dns_challenges: Arc<DashMap<String, Vec<String>, RandomState>>,
     pub(crate) latency: QueryLatencyHistogram,
     pub(crate) counters: ServerRuntimeCounters,
@@ -193,6 +199,10 @@ impl DnsPipeline {
             max_udp_payload_size: AtomicU16::new(DEFAULT_MAX_UDP_PAYLOAD),
             rrl: ResponseRateLimiter::default(),
             recursor: ArcSwapOption::empty(),
+            local_root: ArcSwapOption::empty(),
+            local_root_enabled: AtomicBool::new(false),
+            nsec_cache: Arc::new(AggressiveNsecCache::default()),
+            aggressive_nsec_enabled: AtomicBool::new(true),
             acme_dns_challenges: Arc::new(DashMap::with_hasher(RandomState::default())),
             latency: QueryLatencyHistogram::default(),
             counters: ServerRuntimeCounters::default(),

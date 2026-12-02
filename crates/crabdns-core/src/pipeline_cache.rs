@@ -333,6 +333,13 @@ impl DnsPipeline {
                 if !(rebinding_hit || cname_hit || flags.dnssec_on && flags.client_cd)
                     && let Some(ref msg) = parsed
                 {
+                    if self.aggressive_nsec_enabled.load(Ordering::Relaxed)
+                        && !flags.client_cd
+                        && upstream_label != crate::local_root::LOCAL_ROOT_UPSTREAM_LABEL
+                        && upstream_label != crate::nsec_cache::NSEC_CACHE_UPSTREAM_LABEL
+                    {
+                        self.nsec_cache.ingest_validated_message(msg);
+                    }
                     let cache = self.cache.load();
                     let _ = cache_upstream_response_msg(&cache, cache_key, &resp_bytes, msg);
                 }

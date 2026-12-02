@@ -21,8 +21,10 @@ mod filter_trie;
 pub mod ip_set;
 pub mod lan;
 pub mod llmnr;
+pub mod local_root;
 pub mod mdns;
 pub mod neighbor;
+pub mod nsec_cache;
 pub mod pipeline;
 mod pipeline_cache;
 mod pipeline_exec;
@@ -83,8 +85,13 @@ pub use filter_rules::{
 };
 pub use lan::{DdrConfig, HostsMatch, HostsTable, PrivatePtrRouter};
 pub use llmnr::LlmnrNameResolver;
+pub use local_root::{
+    DEFAULT_ROOT_ZONE_URL, LOCAL_ROOT_UPSTREAM_LABEL, LocalRootStats, LocalRootZone,
+    fetch_and_store_root_zone,
+};
 pub use mdns::MdnsNameResolver;
 pub use neighbor::{NeighborTable, PROC_NET_ARP_PATH, normalize_mac};
+pub use nsec_cache::{AggressiveNsecCache, NSEC_CACHE_UPSTREAM_LABEL, NsecCacheStats};
 pub use pipeline::{
     DnsPipeline, LatencyHistogramSnapshot, PipelineRuntimeMetrics, QueryContext, QueryEvent,
     QueryOutcome, QueryProtocol,

@@ -57,4 +57,16 @@ deny_server?: Array<string>,
 /**
  * CIDR ranges filtered out from recursive answer records.
  */
-deny_answers?: Array<string>, };
+deny_answers?: Array<string>, 
+/**
+ * Enable RFC 8806 local root zone serving & unknown-TLD NXDOMAIN synthesis (default: true when recursive enabled).
+ */
+local_root_zone?: boolean, 
+/**
+ * Enable RFC 8198 aggressive DNSSEC NSEC negative caching (default: true when DNSSEC is enabled).
+ */
+aggressive_nsec?: boolean, 
+/**
+ * Custom URL for fetching the RFC 8806 root zone file (defaults to InterNIC `root.zone`).
+ */
+root_zone_url?: string, };

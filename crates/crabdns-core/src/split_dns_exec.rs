@@ -10,6 +10,8 @@ use crate::clients::ResolvedClientPolicy;
 use crate::config::CompiledUpstreamPolicy;
 use crate::edns::{EcsConfig, resolve_ecs_subnet};
 use crate::lan::is_private_ptr_domain;
+use crate::local_root::LOCAL_ROOT_UPSTREAM_LABEL;
+use crate::nsec_cache::NSEC_CACHE_UPSTREAM_LABEL;
 use crate::pipeline::{DnsPipeline, QueryProtocol};
 use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
 use crate::recursor::{RECURSIVE_UPSTREAM_LABEL, RecursorQueryError};
@@ -324,6 +326,9 @@ impl DnsPipeline {
         if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
+            if let Some(hit) = self.try_local_recursive_shortcuts(request, primary_flags) {
+                return Ok(hit);
+            }
             return recursor
                 .query_message(request)
                 .await
@@ -337,6 +342,26 @@ impl DnsPipeline {
 
         self.exchange_and_validate(&route.pool, primary_query, domain, primary_flags)
             .await
+    }
+
+    fn try_local_recursive_shortcuts(
+        &self,
+        request: &Message,
+        flags: PolicyFlags,
+    ) -> Option<(Vec<u8>, String)> {
+        if self.local_root_enabled.load(Ordering::Relaxed)
+            && let Some(local_root) = self.local_root.load_full()
+            && let Some(wire) = local_root.try_answer(request)
+        {
+            return Some((wire, LOCAL_ROOT_UPSTREAM_LABEL.to_string()));
+        }
+        if self.aggressive_nsec_enabled.load(Ordering::Relaxed)
+            && !flags.client_cd
+            && let Some(wire) = self.nsec_cache.try_synthesize(request)
+        {
+            return Some((wire, NSEC_CACHE_UPSTREAM_LABEL.to_string()));
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,6 +395,9 @@ impl DnsPipeline {
         if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
+            if let Some(hit) = self.try_local_recursive_shortcuts(request, primary_flags) {
+                return Ok(hit);
+            }
             return recursor
                 .query_message(request)
                 .await

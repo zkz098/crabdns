@@ -148,6 +148,12 @@ impl DnsPipeline {
     }
 
     pub fn set_recursive(&self, config: &RecursiveConfig, timeout_ms: u64) -> Result<()> {
+        self.local_root_enabled.store(
+            config.enabled && config.local_root_zone.unwrap_or(true),
+            Ordering::Relaxed,
+        );
+        self.aggressive_nsec_enabled
+            .store(config.aggressive_nsec.unwrap_or(true), Ordering::Relaxed);
         if config.enabled {
             let built = self.build_recursor(config, timeout_ms)?;
             self.recursor.store(Some(Arc::new(built)));
@@ -159,6 +165,23 @@ impl DnsPipeline {
 
     pub fn swap_recursor(&self, recursor: Option<Arc<BuiltinRecursor>>) {
         self.recursor.store(recursor);
+    }
+
+    pub fn swap_local_root(&self, root: Option<Arc<crate::local_root::LocalRootZone>>) {
+        self.local_root.store(root);
+    }
+
+    pub fn set_local_root_enabled(&self, enabled: bool) {
+        self.local_root_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_aggressive_nsec_enabled(&self, enabled: bool) {
+        self.aggressive_nsec_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn clear_nsec_cache(&self) {
+        self.nsec_cache.clear();
     }
 
     pub fn set_llmnr_enabled(&self, enabled: bool) {

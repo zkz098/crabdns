@@ -21,6 +21,7 @@ mod doh3;
 mod doq;
 mod dot;
 mod listeners;
+mod local_root_watch;
 mod ocsp;
 mod split_dns_watch;
 mod tasks;
@@ -76,6 +77,7 @@ pub struct RunningServer {
     log_prune_task: JoinHandle<()>,
     retention_cleanup_task: JoinHandle<()>,
     cf_cdn_task: JoinHandle<()>,
+    local_root_task: JoinHandle<()>,
     tls_watch_task: Option<JoinHandle<()>>,
     ocsp_refresh_task: Option<JoinHandle<()>>,
     acme_renew_task: JoinHandle<()>,
@@ -120,6 +122,7 @@ impl RunningServer {
         join_with_timeout(self.log_prune_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.retention_cleanup_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.cf_cdn_task, GRACEFUL_DRAIN_TIMEOUT).await;
+        join_with_timeout(self.local_root_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.tls_watch_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.ocsp_refresh_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.acme_renew_task, GRACEFUL_DRAIN_TIMEOUT).await;
@@ -537,6 +540,7 @@ struct BackgroundTasks {
     log_prune: JoinHandle<()>,
     retention_cleanup: JoinHandle<()>,
     cf_cdn_speedtest: JoinHandle<()>,
+    local_root_watch: JoinHandle<()>,
     tls_watch: Option<JoinHandle<()>>,
     ocsp_refresh: Option<JoinHandle<()>>,
     sighup: Option<JoinHandle<()>>,
@@ -598,6 +602,11 @@ fn spawn_background_tasks(
             shutdown_rx.clone(),
         ),
         cf_cdn_speedtest: tasks::spawn_cf_cdn_speedtest_task(
+            Arc::clone(&config),
+            Arc::clone(&pipeline),
+            shutdown_rx.clone(),
+        ),
+        local_root_watch: local_root_watch::spawn_local_root_watch_task(
             Arc::clone(&config),
             Arc::clone(&pipeline),
             shutdown_rx.clone(),
@@ -770,6 +779,7 @@ pub async fn spawn_server(mut config: Config) -> anyhow::Result<RunningServer> {
         log_prune_task: bg.log_prune,
         retention_cleanup_task: bg.retention_cleanup,
         cf_cdn_task: bg.cf_cdn_speedtest,
+        local_root_task: bg.local_root_watch,
         tls_watch_task: bg.tls_watch,
         ocsp_refresh_task: bg.ocsp_refresh,
         acme_renew_task,
