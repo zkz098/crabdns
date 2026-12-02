@@ -735,6 +735,13 @@ const en = {
     "Configure upstream scheduling, timeout, blocked response mode, and query log retention.",
   settingsCardBootstrapTitle: "Bootstrap DNS",
   settingsRecursiveTitle: "Built-in Recursive Resolver",
+  settingsModeSwitchTitle: "Resolution Mode",
+  settingsModeSwitchDesc:
+    "Switch between forwarding queries to upstream DNS servers (Relay) or resolving directly from root servers (Recursive).",
+  settingsModeRelay: "Relay Mode",
+  settingsModeRelayDesc: "Forward queries to configured DoH / DoT / DoQ / UDP upstreams",
+  settingsModeRecursive: "Recursive Mode",
+  settingsModeRecursiveDesc: "Iteratively resolve from IANA root servers with built-in recursor",
   settingsRecursiveDesc:
     "Resolve global DNS queries directly from IANA root servers without third-party public resolvers (Split DNS and client overrides still apply).",
   settingsRecursiveEnabled: "Enable Built-in Recursive Resolver",
@@ -1587,6 +1594,13 @@ const zhCN: Record<TranslationKey, string> = {
   settingsCardBasicBehaviorDesc: "设置上游调度方式、超时时间、拦截响应模式及日志保留时长。",
   settingsCardBootstrapTitle: "Bootstrap 引导解析",
   settingsRecursiveTitle: "内置递归解析器",
+  settingsModeSwitchTitle: "解析模式切换",
+  settingsModeSwitchDesc:
+    "选择将查询转发到上游 DNS 服务器（中继模式），或由内置递归解析器直接从根服务器迭代解析（递归模式）。",
+  settingsModeRelay: "中继模式",
+  settingsModeRelayDesc: "转发查询至已配置的 DoH / DoT / DoQ / UDP 上游服务器",
+  settingsModeRecursive: "递归模式",
+  settingsModeRecursiveDesc: "由内置递归解析器直接从 IANA 根服务器迭代解析",
   settingsRecursiveDesc:
     "直接从 IANA 根服务器迭代解析全球域名，无需依赖第三方公共 DNS（Split DNS 与客户端策略覆盖仍优先生效）。",
   settingsRecursiveEnabled: "启用内置递归解析器",
