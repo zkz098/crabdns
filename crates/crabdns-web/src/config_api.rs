@@ -713,15 +713,7 @@ fn apply_pipeline_and_cache_updates(
     pipe.set_rdns_enabled(next.rdns_enabled);
     pipe.set_safesearch(next.safesearch.clone());
     pipe.set_blocked_services(next.blocked_services.clone());
-    pipe.set_local_root_enabled(
-        next.recursive.enabled && next.recursive.local_root_zone.unwrap_or(true),
-    );
-    pipe.set_aggressive_nsec_enabled(next.recursive.aggressive_nsec.unwrap_or(true));
-    match next_recursor {
-        RecursorUpdate::Unchanged => {}
-        RecursorUpdate::Disable => pipe.swap_recursor(None),
-        RecursorUpdate::Replace(rec) => pipe.swap_recursor(Some(rec)),
-    }
+    apply_recursive_updates(pipe, next, next_recursor);
     let _ = pipe.reload_dns64(next.dns64_enabled, &next.dns64_prefixes);
     pipe.set_svcb_sanitization(next.svcb_strip_ech, next.svcb_strip_hints);
     pipe.reload_cf_cdn(next.cf_cdn.clone());
@@ -768,5 +760,36 @@ fn apply_pipeline_and_cache_updates(
         );
     } else if split_dns_changed {
         state.app.pipeline.cache().flush();
+    }
+}
+
+fn apply_recursive_updates(
+    pipe: &Arc<crabdns_core::DnsPipeline>,
+    next: &crabdns_core::Config,
+    next_recursor: RecursorUpdate,
+) {
+    let local_root_enabled =
+        next.recursive.enabled && next.recursive.local_root_zone.unwrap_or(true);
+    pipe.set_local_root_enabled(local_root_enabled);
+    if local_root_enabled && pipe.recursive_status().1.is_none() {
+        let root_zone_path = std::path::PathBuf::from(&next.bootstrap.data_dir).join("root.zone");
+        if root_zone_path.is_file() {
+            let pipe_clone = Arc::clone(pipe);
+            tokio::spawn(async move {
+                if let Ok(Ok(parsed)) = tokio::task::spawn_blocking(move || {
+                    crabdns_core::LocalRootZone::load_from_file(&root_zone_path)
+                })
+                .await
+                {
+                    pipe_clone.swap_local_root(Some(Arc::new(parsed)));
+                }
+            });
+        }
+    }
+    pipe.set_aggressive_nsec_enabled(next.recursive.aggressive_nsec.unwrap_or(true));
+    match next_recursor {
+        RecursorUpdate::Unchanged => {}
+        RecursorUpdate::Disable => pipe.swap_recursor(None),
+        RecursorUpdate::Replace(rec) => pipe.swap_recursor(Some(rec)),
     }
 }
