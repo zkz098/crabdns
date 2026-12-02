@@ -221,13 +221,12 @@ impl DnsPipeline {
         client_ip: IpAddr,
     ) -> (Option<Arc<ResolvedClientPolicy>>, Option<String>) {
         let policy = self.match_client_policy(client_ip, None);
-        let unconfigured_name = if policy.is_none()
-            && (self.log_tx.is_some() || self.filter.has_client_conditions())
-        {
-            self.resolve_unconfigured_client_name(client_ip).0
-        } else {
-            None
-        };
+        let unconfigured_name =
+            if policy.is_none() && (self.log_tx.is_some() || self.filter.has_client_conditions()) {
+                self.resolve_unconfigured_client_name(client_ip).0
+            } else {
+                None
+            };
         (policy, unconfigured_name)
     }
 
@@ -315,9 +314,9 @@ impl DnsPipeline {
             )
         {
             let client_override = policy.and_then(|p| p.safesearch_enabled);
-            if (self.safesearch_enabled.load(Ordering::Relaxed)
-                || client_override == Some(true))
-                && match_safesearch(&self.safesearch.load(), clean_domain, client_override).is_some()
+            if (self.safesearch_enabled.load(Ordering::Relaxed) || client_override == Some(true))
+                && match_safesearch(&self.safesearch.load(), clean_domain, client_override)
+                    .is_some()
             {
                 return true;
             }

@@ -449,8 +449,7 @@ impl HttpClient for ReqwestAcmeHttp {
         let client = self.client.clone();
         Box::pin(async move {
             let (parts, body) = req.into_parts();
-            let body_bytes =
-                axum::body::to_bytes(axum::body::Body::new(body), 10 * 1024 * 1024)
+            let body_bytes = axum::body::to_bytes(axum::body::Body::new(body), 10 * 1024 * 1024)
                 .await
                 .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
             let url = parts.uri.to_string();

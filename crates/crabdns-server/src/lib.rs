@@ -635,7 +635,11 @@ fn spawn_background_tasks(
             Arc::clone(&storage),
             shutdown_rx.clone(),
         ),
-        retention_cleanup: tasks::spawn_retention_cleanup_task(config, storage, shutdown_rx.clone()),
+        retention_cleanup: tasks::spawn_retention_cleanup_task(
+            config,
+            storage,
+            shutdown_rx.clone(),
+        ),
     }
 }
 

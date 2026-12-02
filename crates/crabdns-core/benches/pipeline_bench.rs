@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crabdns_core::cache::CacheKey;
 use crabdns_core::{
-    ClientProfile, DnsCache, DnsPipeline, FilterEngine, SplitDnsRule, UpstreamPolicy,
-    UpstreamPool, UpstreamStrategy,
+    ClientProfile, DnsCache, DnsPipeline, FilterEngine, SplitDnsRule, UpstreamPolicy, UpstreamPool,
+    UpstreamStrategy,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
@@ -235,5 +235,9 @@ fn bench_pipeline_udp_fast(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_pipeline_handle_packet, bench_pipeline_udp_fast);
+criterion_group!(
+    benches,
+    bench_pipeline_handle_packet,
+    bench_pipeline_udp_fast
+);
 criterion_main!(benches);

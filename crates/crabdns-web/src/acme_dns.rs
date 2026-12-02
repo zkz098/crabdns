@@ -374,10 +374,7 @@ impl DnspodDns01 {
             .get("Response")
             .ok_or_else(|| format!("DNSPod {action} missing Response field"))?;
         if let Some(err) = response.get("Error") {
-            let code = err
-                .get("Code")
-                .and_then(Value::as_str)
-                .unwrap_or("Unknown");
+            let code = err.get("Code").and_then(Value::as_str).unwrap_or("Unknown");
             let msg = err
                 .get("Message")
                 .and_then(Value::as_str)
@@ -509,9 +506,9 @@ fn has_txt_value(json: &Value, expected: &str) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|answers| {
             answers.iter().any(|ans| {
-                ans.get("data").and_then(Value::as_str).is_some_and(|data| {
-                    data.trim().trim_matches('"') == expected
-                })
+                ans.get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|data| data.trim().trim_matches('"') == expected)
             })
         })
 }
@@ -557,7 +554,12 @@ mod tests {
     #[test]
     fn test_tc3_signature_format() {
         let dp = DnspodDns01::new("AKIDtest", "SecretKeyTest").unwrap();
-        let auth = dp.sign_tc3("CreateRecord", r#"{"Domain":"example.com"}"#, 1_700_000_000, "2023-11-14");
+        let auth = dp.sign_tc3(
+            "CreateRecord",
+            r#"{"Domain":"example.com"}"#,
+            1_700_000_000,
+            "2023-11-14",
+        );
         assert!(auth.starts_with(
             "TC3-HMAC-SHA256 Credential=AKIDtest/2023-11-14/dnspod/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature="
         ));
@@ -582,34 +584,38 @@ mod tests {
         let app = Router::new()
             .route(
                 "/zones",
-                get(|Query(q): Query<HashMap<String, String>>, headers: AxumHeaders| async move {
-                    assert_eq!(
-                        headers.get("authorization").and_then(|v| v.to_str().ok()),
-                        Some("Bearer cf-tok-123")
-                    );
-                    if q.get("name").map(String::as_str) == Some("example.com") {
-                        Json(serde_json::json!({
-                            "success": true,
-                            "result": [{ "id": "zone-xyz" }]
-                        }))
-                    } else {
-                        Json(serde_json::json!({ "success": true, "result": [] }))
-                    }
-                }),
+                get(
+                    |Query(q): Query<HashMap<String, String>>, headers: AxumHeaders| async move {
+                        assert_eq!(
+                            headers.get("authorization").and_then(|v| v.to_str().ok()),
+                            Some("Bearer cf-tok-123")
+                        );
+                        if q.get("name").map(String::as_str) == Some("example.com") {
+                            Json(serde_json::json!({
+                                "success": true,
+                                "result": [{ "id": "zone-xyz" }]
+                            }))
+                        } else {
+                            Json(serde_json::json!({ "success": true, "result": [] }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/zones/{zone_id}/dns_records",
-                post(move |Path(zone_id): Path<String>, Json(body): Json<Value>| {
-                    let created_c = Arc::clone(&created_c);
-                    async move {
-                        assert_eq!(zone_id, "zone-xyz");
-                        created_c.lock().unwrap().push(body);
-                        Json(serde_json::json!({
-                            "success": true,
-                            "result": { "id": "rec-999" }
-                        }))
-                    }
-                }),
+                post(
+                    move |Path(zone_id): Path<String>, Json(body): Json<Value>| {
+                        let created_c = Arc::clone(&created_c);
+                        async move {
+                            assert_eq!(zone_id, "zone-xyz");
+                            created_c.lock().unwrap().push(body);
+                            Json(serde_json::json!({
+                                "success": true,
+                                "result": { "id": "rec-999" }
+                            }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/zones/{zone_id}/dns_records/{record_id}",
@@ -629,12 +635,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let cf = CloudflareDns01::with_base(
-            &format!("http://{addr}"),
-            "cf-tok-123",
-            None,
-        )
-        .unwrap();
+        let cf = CloudflareDns01::with_base(&format!("http://{addr}"), "cf-tok-123", None).unwrap();
         let fqdn = clean_challenge_fqdn("*.sub.example.com");
         let handle = cf.create_txt(&fqdn, "txt-val-1").await.unwrap();
         assert_eq!(

@@ -22,13 +22,11 @@ const EXACT_ZH_MAP: Record<string, string> = {
   "0 inflight UDP drops": "0 次并发 UDP 丢包",
   "Dropped when concurrent inflight UDP queries hit the limit.":
     "并发处理中的 UDP 查询达到上限时发生丢弃。",
-  "Check upstream latency or reduce burst query load.":
-    "请检查上游响应延迟或降低突发查询负载。",
+  "Check upstream latency or reduce burst query load.": "请检查上游响应延迟或降低突发查询负载。",
 
   // Upstream health
   "No upstreams configured": "未配置上游 DNS 服务器",
-  "Add at least one upstream DNS server in Settings.":
-    "请在设置中至少添加一个上游 DNS 服务器。",
+  "Add at least one upstream DNS server in Settings.": "请在设置中至少添加一个上游 DNS 服务器。",
   "Upstream response speed is abnormally slow; check network or switch to lower-latency servers.":
     "上游响应速度异常缓慢，请检查网络或切换至低延迟服务器。",
   "Check degraded upstream servers or replace unreliable endpoints.":
@@ -39,10 +37,8 @@ const EXACT_ZH_MAP: Record<string, string> = {
   // Bootstrap DNS
   "Not required (IP-based upstreams)": "无需配置（均为 IP 地址上游）",
   "Bootstrap DNS not configured": "未配置引导 DNS（Bootstrap DNS）",
-  "Use an IPv4/IPv6 address for bootstrap_dns.":
-    "请为 bootstrap_dns 配置有效的 IPv4/IPv6 地址。",
-  "Verify network reachability to bootstrap_dns.":
-    "请检查到 bootstrap_dns 的网络连通性。",
+  "Use an IPv4/IPv6 address for bootstrap_dns.": "请为 bootstrap_dns 配置有效的 IPv4/IPv6 地址。",
+  "Verify network reachability to bootstrap_dns.": "请检查到 bootstrap_dns 的网络连通性。",
 
   // Forwarding loop
   "No forwarding loop detected": "未检测到转发环路",
@@ -74,11 +70,9 @@ const EXACT_ZH_MAP: Record<string, string> = {
   "Verify tls_cert_path exists and has read permissions.":
     "请确认 tls_cert_path 文件存在且拥有读取权限。",
   "Invalid PEM certificate": "无效的 PEM 证书文件",
-  "Provide a valid PEM-encoded X.509 certificate.":
-    "请提供有效的 PEM 编码 X.509 证书。",
+  "Provide a valid PEM-encoded X.509 certificate.": "请提供有效的 PEM 编码 X.509 证书。",
   "Invalid X.509 certificate": "无效的 X.509 证书",
-  "Replace the certificate with a valid X.509 file.":
-    "请替换为有效的 X.509 证书文件。",
+  "Replace the certificate with a valid X.509 file.": "请替换为有效的 X.509 证书文件。",
   "Certificate expiry timestamp invalid": "证书过期时间戳无效",
   "Renew or replace the TLS certificate immediately in Settings.":
     "请立即在设置中续期或更换 TLS 证书。",
@@ -103,8 +97,7 @@ const EXACT_ZH_MAP: Record<string, string> = {
 
   // Local data sources
   "Hosts & DHCP leases disabled": "Hosts 与 DHCP 租约解析已禁用",
-  "Verify file paths and read permissions in Settings.":
-    "请在设置中检查文件路径与读取权限。",
+  "Verify file paths and read permissions in Settings.": "请在设置中检查文件路径与读取权限。",
 
   // DNSSEC & clock
   "System clock appears unsynchronized": "系统时钟疑似未同步",
@@ -121,16 +114,14 @@ const EXACT_ZH_MAP: Record<string, string> = {
   "Ensure data_dir exists and is writable by CrabDNS.":
     "请确保 data_dir 目录存在且 CrabDNS 拥有写入权限。",
   "Data directory not writable": "数据目录不可写",
-  "Check filesystem mount options and directory permissions.":
-    "请检查文件系统挂载选项与目录权限。",
+  "Check filesystem mount options and directory permissions.": "请检查文件系统挂载选项与目录权限。",
   "Free disk space or lower log_retention_hours / log_max_disk_mb in Settings.":
     "请清理磁盘空间，或在设置中调低 log_retention_hours / log_max_disk_mb。",
   "Data directory writable": "数据目录可写",
 
   // Cache config
   "DNS cache disabled (size = 0)": "DNS 缓存已禁用（size = 0）",
-  "Every query will be forwarded to upstream resolvers.":
-    "所有查询都将直接转发至上游解析器。",
+  "Every query will be forwarded to upstream resolvers.": "所有查询都将直接转发至上游解析器。",
   "Set cache_size > 0 in Settings for lower latency.":
     "建议在设置中将 cache_size 设为大于 0 以降低延迟。",
   "Cache min TTL exceeds max TTL": "缓存最小 TTL 大于最大 TTL",
@@ -157,10 +148,7 @@ const PATTERN_ZH_RULES: Array<[RegExp, (...args: string[]) => string]> = [
     /^Port (\d+) shared with foreign UID\(s\): (.+)$/,
     (_, port, uids) => `端口 ${port} 正被其他 UID 进程共享：${uids}`,
   ],
-  [
-    /^No SO_REUSEPORT conflict on port (\d+)$/,
-    (_, port) => `端口 ${port} 无 SO_REUSEPORT 冲突`,
-  ],
+  [/^No SO_REUSEPORT conflict on port (\d+)$/, (_, port) => `端口 ${port} 无 SO_REUSEPORT 冲突`],
   // Loopback probe
   [
     /^Target (.+) responded slowly \(threshold (\d+) ms\)\.$/,
@@ -188,24 +176,12 @@ const PATTERN_ZH_RULES: Array<[RegExp, (...args: string[]) => string]> = [
   [/^Degraded: (.+)$/, (_, list) => `异常降级节点：${list}`],
   [/^Failing: (.+)$/, (_, list) => `失败节点：${list}`],
   // Bootstrap DNS
-  [
-    /^Required to resolve upstream host (.+)$/,
-    (_, host) => `用于解析上游域名 ${host}`,
-  ],
-  [
-    /^Unrecognized bootstrap address: (.+)$/,
-    (_, addr) => `无法识别的引导 DNS 地址：${addr}`,
-  ],
-  [
-    /^(.+) reachable \((\d+) ms\)$/,
-    (_, target, ms) => `${target} 可达（${ms} ms）`,
-  ],
+  [/^Required to resolve upstream host (.+)$/, (_, host) => `用于解析上游域名 ${host}`],
+  [/^Unrecognized bootstrap address: (.+)$/, (_, addr) => `无法识别的引导 DNS 地址：${addr}`],
+  [/^(.+) reachable \((\d+) ms\)$/, (_, target, ms) => `${target} 可达（${ms} ms）`],
   [/^(.+) unreachable$/, (_, target) => `${target} 不可达`],
   [/^Resolved (.+)$/, (_, host) => `已成功解析 ${host}`],
-  [
-    /^Failed to resolve (.+) via bootstrap DNS$/,
-    (_, host) => `通过引导 DNS 解析 ${host} 失败`,
-  ],
+  [/^Failed to resolve (.+) via bootstrap DNS$/, (_, host) => `通过引导 DNS 解析 ${host} 失败`],
   // Forwarding loop
   [/^Forwarding loop: (.+)$/, (_, list) => `发现转发环路：${list}`],
   [
@@ -214,19 +190,10 @@ const PATTERN_ZH_RULES: Array<[RegExp, (...args: string[]) => string]> = [
   ],
   // TLS cert health
   [/^Cannot read key file: (.+)$/, (_, path) => `无法读取私钥文件：${path}`],
-  [
-    /^Cannot read certificate file: (.+)$/,
-    (_, path) => `无法读取证书文件：${path}`,
-  ],
+  [/^Cannot read certificate file: (.+)$/, (_, path) => `无法读取证书文件：${path}`],
   [/^Failed to parse PEM in (.+)$/, (_, path) => `解析 PEM 内容失败：${path}`],
-  [
-    /^Failed to parse DER certificate in (.+)$/,
-    (_, path) => `解析 DER 证书失败：${path}`,
-  ],
-  [
-    /^Certificate expired \((\d+)d ago\)$/,
-    (_, days) => `证书已过期（${days} 天前）`,
-  ],
+  [/^Failed to parse DER certificate in (.+)$/, (_, path) => `解析 DER 证书失败：${path}`],
+  [/^Certificate expired \((\d+)d ago\)$/, (_, days) => `证书已过期（${days} 天前）`],
   [/^Certificate expires in (\d+)d$/, (_, days) => `证书将在 ${days} 天后过期`],
   [
     /^Certificate (.+) expired on (\d{4}-\d{2}-\d{2})\.$/,
@@ -243,10 +210,7 @@ const PATTERN_ZH_RULES: Array<[RegExp, (...args: string[]) => string]> = [
     /^Listening on (.+) with empty allow_cidrs and rate_limit_qps = 0\.$/,
     (_, addr) => `当前监听 ${addr}，且 allow_cidrs 为空、rate_limit_qps = 0。`,
   ],
-  [
-    /^Bound to specific interface (.+)$/,
-    (_, addr) => `已绑定至指定地址 ${addr}`,
-  ],
+  [/^Bound to specific interface (.+)$/, (_, addr) => `已绑定至指定地址 ${addr}`],
   [
     /^(\d+) allowed CIDR\(s\) configured$/,
     (_, count) => `已配置 ${count} 条允许网段（allow_cidrs）`,
@@ -256,38 +220,25 @@ const PATTERN_ZH_RULES: Array<[RegExp, (...args: string[]) => string]> = [
   [/^Host DNS points to (.+)$/, (_, list) => `宿主机 DNS 指向 ${list}`],
   [
     /^CrabDNS listens on (.+), but \/etc\/resolv\.conf does not reference local loopback or listen IP\.$/,
-    (_, addr) =>
-      `CrabDNS 监听在 ${addr}，但 /etc/resolv.conf 未指向本地回环或监听 IP。`,
+    (_, addr) => `CrabDNS 监听在 ${addr}，但 /etc/resolv.conf 未指向本地回环或监听 IP。`,
   ],
   [/^Host DNS active \((.+)\)$/, (_, list) => `宿主机 DNS 已接管（${list}）`],
-  [
-    /^Custom port :(\d+) · host (.+)$/,
-    (_, port, list) => `自定义端口 :${port} · 宿主机 ${list}`,
-  ],
+  [/^Custom port :(\d+) · host (.+)$/, (_, port, list) => `自定义端口 :${port} · 宿主机 ${list}`],
   // Local data sources
   [/^(\d+) source\(s\) readable$/, (_, count) => `${count} 个本地数据源可读`],
-  [
-    /^(\d+) source\(s\) unreadable$/,
-    (_, count) => `${count} 个本地数据源不可读`,
-  ],
+  [/^(\d+) source\(s\) unreadable$/, (_, count) => `${count} 个本地数据源不可读`],
   [/^Cannot open: (.+)$/, (_, list) => `无法打开：${list}`],
   // DNSSEC & clock
   [
     /^Current UNIX timestamp \((\d+)\) is before 2024\.$/,
     (_, ts) => `当前 UNIX 时间戳（${ts}）早于 2024 年。`,
   ],
-  [
-    /^(\d+) empty trust anchor entry found\.$/,
-    (_, count) => `发现 ${count} 条空白信任锚配置。`,
-  ],
+  [/^(\d+) empty trust anchor entry found\.$/, (_, count) => `发现 ${count} 条空白信任锚配置。`],
   // Data dir storage
   [/^Path: (.+) · log cap (\d+) MB$/, (_, path, cap) => `路径：${path} · 日志上限 ${cap} MB`],
   [/^Path: (.+)$/, (_, path) => `路径：${path}`],
   [/^Write check failed in (.+)$/, (_, path) => `目录写入测试失败：${path}`],
-  [
-    /^(\d+) MB free \(low disk space\)$/,
-    (_, mb) => `剩余 ${mb} MB（磁盘空间不足）`,
-  ],
+  [/^(\d+) MB free \(low disk space\)$/, (_, mb) => `剩余 ${mb} MB（磁盘空间不足）`],
   [
     /^Data dir (.+) has (\d+) MB free; configured log_max_disk_mb is (\d+) MB\.$/,
     (_, path, freeMb, capMb) =>

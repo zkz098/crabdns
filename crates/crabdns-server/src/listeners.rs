@@ -157,10 +157,10 @@ mod udp_batch {
 
     impl UdpBatchBuffers {
         pub fn new() -> Self {
-            let mut recv_bufs: Vec<Vec<u8>> = (0..BATCH_SIZE).map(|_| vec![0_u8; BUF_CAP]).collect();
-            let send_bufs: Vec<Vec<u8>> = (0..BATCH_SIZE)
-                .map(|_| Vec::with_capacity(512))
-                .collect();
+            let mut recv_bufs: Vec<Vec<u8>> =
+                (0..BATCH_SIZE).map(|_| vec![0_u8; BUF_CAP]).collect();
+            let send_bufs: Vec<Vec<u8>> =
+                (0..BATCH_SIZE).map(|_| Vec::with_capacity(512)).collect();
             // SAFETY: C POD structs (`iovec`, `sockaddr_storage`, `mmsghdr`) are valid when zero-initialized.
             let mut recv_iov: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
             let recv_addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
@@ -286,18 +286,16 @@ mod udp_batch {
         match i32::from(storage.ss_family) {
             libc::AF_INET => {
                 // SAFETY: `ss_family == AF_INET` guarantees the storage holds a `sockaddr_in`.
-                let sa: libc::sockaddr_in = unsafe {
-                    std::ptr::read_unaligned((&raw const *storage).cast())
-                };
+                let sa: libc::sockaddr_in =
+                    unsafe { std::ptr::read_unaligned((&raw const *storage).cast()) };
                 let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
                 let port = u16::from_be(sa.sin_port);
                 Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
             }
             libc::AF_INET6 => {
                 // SAFETY: `ss_family == AF_INET6` guarantees the storage holds a `sockaddr_in6`.
-                let sa: libc::sockaddr_in6 = unsafe {
-                    std::ptr::read_unaligned((&raw const *storage).cast())
-                };
+                let sa: libc::sockaddr_in6 =
+                    unsafe { std::ptr::read_unaligned((&raw const *storage).cast()) };
                 let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
                 let port = u16::from_be(sa.sin6_port);
                 Some(SocketAddr::V6(SocketAddrV6::new(
@@ -411,14 +409,8 @@ mod udp_batch {
 
             assert_eq!(batch.send_iov[0].iov_len, 5);
             assert_eq!(batch.send_iov[1].iov_len, 6);
-            assert_eq!(
-                storage_to_socket_addr(&batch.send_addrs[0]),
-                Some(peer0)
-            );
-            assert_eq!(
-                storage_to_socket_addr(&batch.send_addrs[1]),
-                Some(peer1)
-            );
+            assert_eq!(storage_to_socket_addr(&batch.send_addrs[0]), Some(peer0));
+            assert_eq!(storage_to_socket_addr(&batch.send_addrs[1]), Some(peer1));
         }
     }
 }

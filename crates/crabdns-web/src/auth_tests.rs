@@ -92,7 +92,10 @@ fn test_login_rate_limiter_prunes_expired_and_caps_entries() {
 #[test]
 fn test_csrf_origin_http1_host_header() {
     let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, HeaderValue::from_static("dns.example.com:3000"));
+    headers.insert(
+        header::HOST,
+        HeaderValue::from_static("dns.example.com:3000"),
+    );
     headers.insert(
         header::ORIGIN,
         HeaderValue::from_static("http://dns.example.com:3000"),

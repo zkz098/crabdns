@@ -432,9 +432,7 @@ impl RuleSet {
             &heap_ids
         };
 
-        let hits = self
-            .trie
-            .match_label_ids_unified(label_ids, clean, ctx);
+        let hits = self.trie.match_label_ids_unified(label_ids, clean, ctx);
 
         if let Some(dec) = self.resolve_bucket(
             hits[RuleBucket::ImportantAllow as usize],

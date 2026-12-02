@@ -512,10 +512,7 @@ impl DnsCache {
                 qclass: key.qclass,
                 ecs_subnet: key.ecs_subnet,
                 dnssec_do: key.dnssec_do,
-                upstream_scope: key
-                    .upstream_scope
-                    .as_ref()
-                    .map(|s| s.as_str().to_string()),
+                upstream_scope: key.upstream_scope.as_ref().map(|s| s.as_str().to_string()),
                 wire_bytes: entry.wire_bytes.to_vec(),
                 expires_at_unix_secs: expires_at,
                 ttl_secs,

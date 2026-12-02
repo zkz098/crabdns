@@ -123,7 +123,8 @@ impl StorageEngine {
     pub fn prune_config_history(&self, max_count: u64, retention_days: u64) -> Result<usize> {
         let now_secs = i64::try_from(unix_now_ms() / 1000).unwrap_or(i64::MAX);
         let cutoff_secs = (retention_days > 0).then(|| {
-            let age_secs = i64::try_from(retention_days.saturating_mul(SECS_PER_DAY)).unwrap_or(i64::MAX);
+            let age_secs =
+                i64::try_from(retention_days.saturating_mul(SECS_PER_DAY)).unwrap_or(i64::MAX);
             now_secs.saturating_sub(age_secs)
         });
 

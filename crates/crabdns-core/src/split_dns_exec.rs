@@ -12,7 +12,9 @@ use crate::edns::{EcsConfig, resolve_ecs_subnet};
 use crate::lan::is_private_ptr_domain;
 use crate::pipeline::{DnsPipeline, QueryProtocol};
 use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
-use crate::split_dns::{CompiledResponseIpRule, RouteTarget, SplitQueryContext, next_route_target_uid};
+use crate::split_dns::{
+    CompiledResponseIpRule, RouteTarget, SplitQueryContext, next_route_target_uid,
+};
 use crate::upstream::UpstreamPool;
 
 pub(crate) struct FastResolvedRoute {
@@ -127,7 +129,10 @@ impl DnsPipeline {
                             (merged, Some(scope))
                         }
                     }
-                    None => (Arc::clone(&m.target.policy), Some(Arc::clone(&m.target.scope))),
+                    None => (
+                        Arc::clone(&m.target.policy),
+                        Some(Arc::clone(&m.target.scope)),
+                    ),
                 };
                 return FastResolvedRoute {
                     pool: Arc::clone(&m.target.pool),
@@ -250,12 +255,7 @@ impl DnsPipeline {
                 pool: Arc::clone(&default_route.pool),
                 policy: default_policy,
                 is_local_route: default_route.is_local_route,
-                scope: Arc::from(
-                    default_route
-                        .cache_scope
-                        .as_deref()
-                        .unwrap_or("default"),
-                ),
+                scope: Arc::from(default_route.cache_scope.as_deref().unwrap_or("default")),
             });
         }
 

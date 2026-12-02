@@ -84,8 +84,7 @@ impl DnsPipeline {
         let peer_ip = ctx.client_addr.ip();
         let (edns_mac, effective_ctx) = if self.is_trusted_forwarder(peer_ip) {
             let mac = extract_edns_mac(&request);
-            let client_ip = extract_edns_client_ip(&request)
-                .map_or(peer_ip, crate::normalize_ip);
+            let client_ip = extract_edns_client_ip(&request).map_or(peer_ip, crate::normalize_ip);
             (
                 mac,
                 QueryContext {
