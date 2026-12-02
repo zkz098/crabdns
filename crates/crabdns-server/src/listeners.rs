@@ -207,6 +207,11 @@ mod udp_batch {
             }
         }
 
+        #[cfg(target_env = "musl")]
+        const MMSG_DONTWAIT_FLAGS: libc::c_uint = libc::MSG_DONTWAIT.cast_unsigned();
+        #[cfg(not(target_env = "musl"))]
+        const MMSG_DONTWAIT_FLAGS: libc::c_int = libc::MSG_DONTWAIT;
+
         pub fn recv_batch(&mut self, fd: RawFd) -> std::io::Result<usize> {
             self.prepare_recv_headers();
             // SAFETY: `fd` is a valid non-blocking UDP socket fd; `recv_hdrs` points to owned
@@ -216,7 +221,7 @@ mod udp_batch {
                     fd,
                     self.recv_hdrs.as_mut_ptr(),
                     BATCH_SIZE as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    Self::MMSG_DONTWAIT_FLAGS,
                     std::ptr::null_mut(),
                 )
             };
@@ -277,7 +282,7 @@ mod udp_batch {
                     fd,
                     self.send_hdrs.as_mut_ptr(),
                     count as libc::c_uint,
-                    libc::MSG_DONTWAIT,
+                    Self::MMSG_DONTWAIT_FLAGS,
                 )
             };
             if n < 0 {
