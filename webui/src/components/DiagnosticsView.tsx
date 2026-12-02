@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onMount, Show } from "solid-js";
-import { t, type TranslationKey } from "../i18n";
+import { locale, t, type TranslationKey } from "../i18n";
+import { translateDiagnosticText, translateTraceOutcome } from "../utils/diagnosticsI18n";
 import type { DiagnosticCategory } from "../types/DiagnosticCategory";
 import type { DiagnosticItem } from "../types/DiagnosticItem";
 import type { DiagnosticStatus } from "../types/DiagnosticStatus";
@@ -21,6 +22,7 @@ const ITEM_TITLE_KEYS: Record<string, TranslationKey> = {
   local_data_sources: "diagItemLocalSources",
   data_dir_storage: "diagItemDataStorage",
   cache_config: "diagItemCacheConfig",
+  diagnostics_blocking_error: "diagItemBlockingError",
 };
 
 const TRACE_QTYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "HTTPS", "PTR"] as const;
@@ -300,7 +302,9 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                       : "-"
                   }
                   subLabel={
-                    r().metrics.error_rate_pct === null ? t("diagMetricNoData") : "SERVFAIL / Error"
+                    r().metrics.error_rate_pct === null
+                      ? t("diagMetricNoData")
+                      : t("diagMetricErrorSub")
                   }
                   icon="i-ri-shield-check-line"
                   tone={
@@ -441,7 +445,7 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                     {tr().qtype}
                   </span>
                   <span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/20">
-                    {tr().outcome} · {tr().rcode}
+                    {translateTraceOutcome(tr().outcome, locale())} · {tr().rcode}
                   </span>
                 </div>
                 <span class="font-mono text-[11px] text-[#666666] dark:text-[#a1a1aa] tabular-nums">
@@ -460,7 +464,7 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                         {idx() + 1}. {traceStageLabel(step.stage)}:
                       </span>
                       <span class="text-[#171717] dark:text-[#ededed] break-all">
-                        {step.detail}
+                        {translateDiagnosticText(step.detail, locale())}
                       </span>
                     </div>
                   )}
@@ -639,13 +643,15 @@ function SeveritySection(props: {
                   </span>
                 </div>
                 <span class="font-mono text-[11px] text-[#52525b] dark:text-[#a1a1aa] bg-white dark:bg-[#0a0a0a] border border-[#eaeaea] dark:border-[#262626] px-2 py-0.5 rounded">
-                  {item.summary}
+                  {translateDiagnosticText(item.summary, locale())}
                 </span>
               </div>
 
               <Show when={item.detail}>
                 {(detail) => (
-                  <p class="text-xs text-[#666666] dark:text-[#a1a1aa] pl-4">{detail()}</p>
+                  <p class="text-xs text-[#666666] dark:text-[#a1a1aa] pl-4">
+                    {translateDiagnosticText(detail(), locale())}
+                  </p>
                 )}
               </Show>
 
@@ -656,7 +662,7 @@ function SeveritySection(props: {
                   >
                     <div class="flex items-start gap-1.5 min-w-0">
                       <span class="i-ri-lightbulb-line text-xs shrink-0 mt-0.5" />
-                      <span>{hint()}</span>
+                      <span>{translateDiagnosticText(hint(), locale())}</span>
                     </div>
                     <Show when={item.action_tab && props.onNavigateTab}>
                       <button
