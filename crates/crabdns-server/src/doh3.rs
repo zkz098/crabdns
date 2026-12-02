@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,13 +10,12 @@ use h3::server::RequestStream;
 use http::{Method, Request, Response, StatusCode, header};
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{Endpoint, ServerConfig, TransportConfig};
-use rustls::ServerConfig as RustlsServerConfig;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ResolvesServerCert;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::dot::extract_sni_client_id;
+use crate::tls::{TlsManager, TlsSessionState, build_rustls_server_config};
 use crate::{GRACEFUL_DRAIN_TIMEOUT, IpConnLimiter, drain_join_set};
 
 const MAX_DOH3_PACKET_BYTES: usize = 65_535;
@@ -25,22 +23,12 @@ const DOH3_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DOH3_STREAMS_PER_CONN: usize = 64;
 const DNS_MESSAGE_MIME: &str = "application/dns-message";
 
-pub fn build_doh3_server_config(
-    cert_path: &Path,
-    key_path: &Path,
+pub(crate) fn build_doh3_server_config(
+    cert_resolver: Arc<dyn ResolvesServerCert>,
+    session_state: &TlsSessionState,
     idle_timeout: Duration,
 ) -> anyhow::Result<ServerConfig> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(cert_path)?.collect::<std::result::Result<Vec<_>, _>>()?;
-    if certs.is_empty() {
-        anyhow::bail!("no certificates found in {}", cert_path.display());
-    }
-    let key = PrivateKeyDer::from_pem_file(key_path)?;
-    let mut tls_cfg = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+    let tls_cfg = build_rustls_server_config(cert_resolver, vec![b"h3".to_vec()], session_state);
 
     let quic_crypto = QuicServerConfig::try_from(tls_cfg)?;
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));
@@ -60,39 +48,36 @@ pub fn bind_doh3_endpoint(
     Ok(Endpoint::server(server_config, addr)?)
 }
 
-pub type Doh3ListenerParts = (
-    Option<SocketAddr>,
-    Option<Endpoint>,
-    Option<tokio::task::JoinHandle<()>>,
-);
+pub type Doh3ListenerParts = (Option<SocketAddr>, Option<tokio::task::JoinHandle<()>>);
 
-pub fn start_doh3_listener(
+pub(crate) fn start_doh3_listener(
     config: &Arc<ArcSwap<Config>>,
     pipeline: &Arc<DnsPipeline>,
+    tls_manager: &TlsManager,
     max_connections: usize,
     idle_timeout: Duration,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<Doh3ListenerParts> {
     let cfg = config.load_full();
-    let (Some(addr), Some(cert_p), Some(key_p)) = (
-        cfg.bootstrap.listen_doh3,
-        cfg.tls_cert_path.as_deref(),
-        cfg.tls_key_path.as_deref(),
-    ) else {
-        return Ok((None, None, None));
+    let Some(addr) = cfg.bootstrap.listen_doh3 else {
+        return Ok((None, None));
     };
-    let quic_cfg = build_doh3_server_config(cert_p, key_p, idle_timeout)?;
+    let Some(cert_resolver) = tls_manager.cert_resolver() else {
+        return Ok((None, None));
+    };
+    let quic_cfg =
+        build_doh3_server_config(cert_resolver, tls_manager.session_state(), idle_timeout)?;
     let endpoint = bind_doh3_endpoint(addr, quic_cfg)?;
     let bound = endpoint.local_addr()?;
     let task = tokio::spawn(run_doh3_server(
-        endpoint.clone(),
+        endpoint,
         Arc::clone(config),
         Arc::clone(pipeline),
         max_connections,
         idle_timeout,
         shutdown_rx.clone(),
     ));
-    Ok((Some(bound), Some(endpoint), Some(task)))
+    Ok((Some(bound), Some(task)))
 }
 
 pub async fn run_doh3_server(

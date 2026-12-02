@@ -16,25 +16,45 @@ use crabdns_web::tls_api::{TlsReloader, TlsStatusResponse};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions};
+use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::doh3::build_doh3_server_config;
-use crate::doq::build_doq_server_config;
+use crate::ocsp::{OcspCertResolver, OcspQueryTarget, build_ocsp_query, fetch_ocsp_response};
 use crate::{IpConnGuard, IpConnLimiter};
 
 const HTTPS_MAX_HANDSHAKES: usize = 256;
 const HTTPS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const TLS_SESSION_CACHE_CAPACITY: usize = 4096;
 
-pub fn build_tls_acceptor_with_meta(
+/// Shared TLS session resumption state (1-RTT session cache + rotating ticket keys)
+/// reused across HTTPS, `DoT`, `DoQ`, `DoH3`, and across certificate reloads.
+#[derive(Clone)]
+pub(crate) struct TlsSessionState {
+    pub session_storage: Arc<dyn StoresServerSessions>,
+    pub ticketer: Arc<dyn rustls::server::ProducesTickets>,
+}
+
+impl TlsSessionState {
+    pub fn new() -> anyhow::Result<Self> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new()?;
+        Ok(Self {
+            session_storage: ServerSessionMemoryCache::new(TLS_SESSION_CACHE_CAPACITY),
+            ticketer,
+        })
+    }
+}
+
+pub(crate) fn load_certified_key_and_meta(
     cert_path: &Path,
     key_path: &Path,
-    alpn_protocols: Vec<Vec<u8>>,
-) -> anyhow::Result<(TlsAcceptor, String, usize)> {
+) -> anyhow::Result<(Arc<CertifiedKey>, String, usize, Option<OcspQueryTarget>)> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certs: Vec<CertificateDer<'static>> =
         CertificateDer::pem_file_iter(cert_path)?.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -43,18 +63,26 @@ pub fn build_tls_acceptor_with_meta(
     }
     let cert_count = certs.len();
     let fingerprint = sha256_hex(certs[0].as_ref());
+    let ocsp_target = build_ocsp_query(&certs);
 
     let key = PrivateKeyDer::from_pem_file(key_path)?;
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)?;
+    let certified_key = Arc::new(CertifiedKey::new(certs, signing_key));
+    Ok((certified_key, fingerprint, cert_count, ocsp_target))
+}
+
+pub(crate) fn build_rustls_server_config(
+    cert_resolver: Arc<dyn ResolvesServerCert>,
+    alpn_protocols: Vec<Vec<u8>>,
+    session_state: &TlsSessionState,
+) -> ServerConfig {
     let mut server_config = ServerConfig::builder()
         .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        .with_cert_resolver(cert_resolver);
     server_config.alpn_protocols = alpn_protocols;
-
-    Ok((
-        TlsAcceptor::from(Arc::new(server_config)),
-        fingerprint,
-        cert_count,
-    ))
+    server_config.session_storage = Arc::clone(&session_state.session_storage);
+    server_config.ticketer = Arc::clone(&session_state.ticketer);
+    server_config
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -69,9 +97,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub struct TlsManager {
     dot_acceptor: Option<Arc<ArcSwap<TlsAcceptor>>>,
     https_acceptor: Option<Arc<ArcSwap<TlsAcceptor>>>,
-    doq_endpoint: Mutex<Option<quinn::Endpoint>>,
-    doh3_endpoint: Mutex<Option<quinn::Endpoint>>,
-    doq_idle_timeout: Duration,
+    session_state: TlsSessionState,
+    cert_resolver: Option<Arc<OcspCertResolver>>,
+    ocsp_target: ArcSwap<Option<OcspQueryTarget>>,
+    ocsp_notify: Arc<Notify>,
     cert_path: ArcSwap<Option<PathBuf>>,
     key_path: ArcSwap<Option<PathBuf>>,
     status: ArcSwap<TlsStatusResponse>,
@@ -84,10 +113,12 @@ impl TlsManager {
         dot_listen: Option<SocketAddr>,
         quic_listen: Option<SocketAddr>,
         doh3_listen: Option<SocketAddr>,
-        doq_idle_timeout: Duration,
+        _doq_idle_timeout: Duration,
         cert_path: Option<&Path>,
         key_path: Option<&Path>,
     ) -> anyhow::Result<Self> {
+        let session_state = TlsSessionState::new()?;
+        let ocsp_notify = Arc::new(Notify::new());
         let active = https_listen.is_some()
             || dot_listen.is_some()
             || quic_listen.is_some()
@@ -112,9 +143,10 @@ impl TlsManager {
             return Ok(Self {
                 dot_acceptor: None,
                 https_acceptor: None,
-                doq_endpoint: Mutex::new(None),
-                doh3_endpoint: Mutex::new(None),
-                doq_idle_timeout,
+                session_state,
+                cert_resolver: None,
+                ocsp_target: ArcSwap::from_pointee(None),
+                ocsp_notify,
                 cert_path: ArcSwap::from_pointee(cert_path.map(Path::to_path_buf)),
                 key_path: ArcSwap::from_pointee(key_path.map(Path::to_path_buf)),
                 status: ArcSwap::from_pointee(status),
@@ -129,36 +161,27 @@ impl TlsManager {
             anyhow::anyhow!("TLS listener requires tls_key_path to be configured")
         })?;
 
-        let mut fingerprint = None;
-        let mut cert_count = 0;
+        let (certified_key, fingerprint, cert_count, ocsp_target) =
+            load_certified_key_and_meta(cert, key)?;
+        let cert_resolver = Arc::new(OcspCertResolver::new(fingerprint.clone(), certified_key));
 
-        let dot_acceptor = if dot_listen.is_some() {
-            let (acc, fp, count) = build_tls_acceptor_with_meta(cert, key, vec![b"dot".to_vec()])?;
-            fingerprint = Some(fp);
-            cert_count = count;
-            Some(Arc::new(ArcSwap::from_pointee(acc)))
-        } else {
-            None
-        };
+        let dot_acceptor = dot_listen.is_some().then(|| {
+            let cfg = build_rustls_server_config(
+                Arc::clone(&cert_resolver) as _,
+                vec![b"dot".to_vec()],
+                &session_state,
+            );
+            Arc::new(ArcSwap::from_pointee(TlsAcceptor::from(Arc::new(cfg))))
+        });
 
-        let https_acceptor = if https_listen.is_some() {
-            let (acc, fp, count) = build_tls_acceptor_with_meta(
-                cert,
-                key,
+        let https_acceptor = https_listen.is_some().then(|| {
+            let cfg = build_rustls_server_config(
+                Arc::clone(&cert_resolver) as _,
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            )?;
-            fingerprint = Some(fp);
-            cert_count = count;
-            Some(Arc::new(ArcSwap::from_pointee(acc)))
-        } else {
-            None
-        };
-
-        if (quic_listen.is_some() || doh3_listen.is_some()) && fingerprint.is_none() {
-            let (_, fp, count) = build_tls_acceptor_with_meta(cert, key, vec![b"doq".to_vec()])?;
-            fingerprint = Some(fp);
-            cert_count = count;
-        }
+                &session_state,
+            );
+            Arc::new(ArcSwap::from_pointee(TlsAcceptor::from(Arc::new(cfg))))
+        });
 
         let status = TlsStatusResponse {
             https_enabled: https_listen.is_some(),
@@ -172,7 +195,7 @@ impl TlsManager {
             cert_path: Some(cert.display().to_string()),
             key_path: Some(key.display().to_string()),
             last_loaded_at: Some(Utc::now()),
-            cert_fingerprint_sha256: fingerprint,
+            cert_fingerprint_sha256: Some(fingerprint),
             cert_count,
             last_error: None,
         };
@@ -180,14 +203,31 @@ impl TlsManager {
         Ok(Self {
             dot_acceptor,
             https_acceptor,
-            doq_endpoint: Mutex::new(None),
-            doh3_endpoint: Mutex::new(None),
-            doq_idle_timeout,
+            session_state,
+            cert_resolver: Some(cert_resolver),
+            ocsp_target: ArcSwap::from_pointee(ocsp_target),
+            ocsp_notify,
             cert_path: ArcSwap::from_pointee(Some(cert.to_path_buf())),
             key_path: ArcSwap::from_pointee(Some(key.to_path_buf())),
             status: ArcSwap::from_pointee(status),
             reload_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn session_state(&self) -> &TlsSessionState {
+        &self.session_state
+    }
+
+    pub(crate) fn cert_resolver(&self) -> Option<Arc<OcspCertResolver>> {
+        self.cert_resolver.clone()
+    }
+
+    pub(crate) fn ocsp_target(&self) -> Option<OcspQueryTarget> {
+        self.ocsp_target.load().as_ref().clone()
+    }
+
+    pub(crate) fn ocsp_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.ocsp_notify)
     }
 
     pub fn dot_acceptor(&self) -> Option<Arc<ArcSwap<TlsAcceptor>>> {
@@ -196,22 +236,6 @@ impl TlsManager {
 
     pub fn https_acceptor(&self) -> Option<Arc<ArcSwap<TlsAcceptor>>> {
         self.https_acceptor.clone()
-    }
-
-    pub fn set_doq_endpoint(&self, endpoint: Option<quinn::Endpoint>) {
-        let mut guard = self
-            .doq_endpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = endpoint;
-    }
-
-    pub fn set_doh3_endpoint(&self, endpoint: Option<quinn::Endpoint>) {
-        let mut guard = self
-            .doh3_endpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = endpoint;
     }
 
     pub fn update_bound_addrs(
@@ -245,52 +269,6 @@ impl TlsManager {
     }
 }
 
-struct BuiltAcceptors {
-    dot: Option<TlsAcceptor>,
-    https: Option<TlsAcceptor>,
-    fingerprint: Option<String>,
-    cert_count: usize,
-}
-
-impl TlsManager {
-    fn try_build_new_acceptors(
-        &self,
-        cert: &Path,
-        key: &Path,
-    ) -> std::result::Result<BuiltAcceptors, String> {
-        let mut fingerprint = None;
-        let mut cert_count = 0;
-
-        let dot = if self.dot_acceptor.is_some() {
-            let (acc, fp, count) = build_tls_acceptor_with_meta(cert, key, vec![b"dot".to_vec()])
-                .map_err(|e| e.to_string())?;
-            fingerprint = Some(fp);
-            cert_count = count;
-            Some(acc)
-        } else {
-            None
-        };
-
-        let https = if self.https_acceptor.is_some() {
-            let (acc, fp, count) =
-                build_tls_acceptor_with_meta(cert, key, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
-                    .map_err(|e| e.to_string())?;
-            fingerprint = Some(fp);
-            cert_count = count;
-            Some(acc)
-        } else {
-            None
-        };
-
-        Ok(BuiltAcceptors {
-            dot,
-            https,
-            fingerprint,
-            cert_count,
-        })
-    }
-}
-
 impl TlsReloader for TlsManager {
     fn status(&self) -> TlsStatusResponse {
         self.status.load().as_ref().clone()
@@ -306,13 +284,9 @@ impl TlsReloader for TlsManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if self.dot_acceptor.is_none()
-            && self.https_acceptor.is_none()
-            && !self.status.load().doq_enabled
-            && !self.status.load().doh3_enabled
-        {
+        let Some(resolver) = &self.cert_resolver else {
             return Err("TLS listeners are not active".to_string());
-        }
+        };
 
         let eff_cert = next_cert_path
             .map(Path::to_path_buf)
@@ -323,51 +297,30 @@ impl TlsReloader for TlsManager {
             .or_else(|| self.key_path.load().as_ref().clone())
             .ok_or_else(|| "tls_key_path is not configured".to_string())?;
 
-        let built = match self.try_build_new_acceptors(&eff_cert, &eff_key) {
-            Ok(ok) => ok,
-            Err(err) => {
-                let mut failed_status = self.status.load().as_ref().clone();
-                failed_status.last_error = Some(err.clone());
-                self.status.store(Arc::new(failed_status));
-                return Err(err);
-            }
-        };
+        let (certified_key, fp, count, ocsp_target) =
+            match load_certified_key_and_meta(&eff_cert, &eff_key) {
+                Ok(ok) => ok,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let mut failed_status = self.status.load().as_ref().clone();
+                    failed_status.last_error = Some(msg.clone());
+                    self.status.store(Arc::new(failed_status));
+                    return Err(msg);
+                }
+            };
 
-        if let (Some(slot), Some(acc)) = (&self.dot_acceptor, built.dot) {
-            slot.store(Arc::new(acc));
-        }
-        if let (Some(slot), Some(acc)) = (&self.https_acceptor, built.https) {
-            slot.store(Arc::new(acc));
-        }
-        if let Some(ep) = self
-            .doq_endpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            let doq_cfg = build_doq_server_config(&eff_cert, &eff_key, self.doq_idle_timeout)
-                .map_err(|e| e.to_string())?;
-            ep.set_server_config(Some(doq_cfg));
-        }
-        if let Some(ep) = self
-            .doh3_endpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            let doh3_cfg = build_doh3_server_config(&eff_cert, &eff_key, self.doq_idle_timeout)
-                .map_err(|e| e.to_string())?;
-            ep.set_server_config(Some(doh3_cfg));
-        }
+        resolver.update_key(fp.clone(), certified_key);
+        self.ocsp_target.store(Arc::new(ocsp_target));
+        self.ocsp_notify.notify_one();
+
         self.cert_path.store(Arc::new(Some(eff_cert.clone())));
         self.key_path.store(Arc::new(Some(eff_key.clone())));
 
         let mut updated = self.status.load().as_ref().clone();
         updated.cert_path = Some(eff_cert.display().to_string());
         updated.key_path = Some(eff_key.display().to_string());
-        let (fp, count) = (built.fingerprint, built.cert_count);
         updated.last_loaded_at = Some(Utc::now());
-        updated.cert_fingerprint_sha256 = fp;
+        updated.cert_fingerprint_sha256 = Some(fp);
         updated.cert_count = count;
         updated.last_error = None;
         self.status.store(Arc::new(updated.clone()));
@@ -566,4 +519,75 @@ where
     fn local_addr(&self) -> io::Result<Self::Addr> {
         self.inner.local_addr()
     }
+}
+
+pub fn spawn_ocsp_refresh_task(
+    tls_manager: Arc<TlsManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    const OCSP_REFRESH_INTERVAL: Duration = Duration::from_hours(6);
+    const OCSP_RETRY_INTERVAL: Duration = Duration::from_mins(30);
+    const OCSP_STARTUP_DELAY: Duration = Duration::from_secs(2);
+
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to build HTTP client for OCSP stapling");
+                return;
+            }
+        };
+        let notify = tls_manager.ocsp_notify();
+
+        // Brief delay so startup is never blocked on external OCSP responder I/O.
+        tokio::select! {
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            () = notify.notified() => {}
+            () = tokio::time::sleep(OCSP_STARTUP_DELAY) => {}
+        }
+
+        loop {
+            let mut next_delay = OCSP_REFRESH_INTERVAL;
+            if let (Some(target), Some(resolver)) =
+                (tls_manager.ocsp_target(), tls_manager.cert_resolver())
+            {
+                let expected_fp = resolver.current_fingerprint();
+                match fetch_ocsp_response(&client, &target).await {
+                    Ok(ocsp_der) => {
+                        if resolver.update_ocsp(&expected_fp, ocsp_der) {
+                            tracing::info!(
+                                responder = %target.responder_url,
+                                "OCSP stapling response refreshed"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            responder = %target.responder_url,
+                            error = %err,
+                            "OCSP stapling refresh failed"
+                        );
+                        next_delay = OCSP_RETRY_INTERVAL;
+                    }
+                }
+            }
+
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = notify.notified() => {}
+                () = tokio::time::sleep(next_delay) => {}
+            }
+        }
+    })
 }

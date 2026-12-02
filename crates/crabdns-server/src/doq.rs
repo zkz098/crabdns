@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,13 +6,12 @@ use arc_swap::ArcSwap;
 use crabdns_core::{Config, DnsPipeline, QueryContext, QueryProtocol, build_raw_formerr};
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{Endpoint, ServerConfig, TransportConfig};
-use rustls::ServerConfig as RustlsServerConfig;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ResolvesServerCert;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::dot::extract_sni_client_id;
+use crate::tls::{TlsManager, TlsSessionState, build_rustls_server_config};
 use crate::{GRACEFUL_DRAIN_TIMEOUT, IpConnLimiter, drain_join_set};
 
 const MAX_DOQ_STREAMS_PER_CONN: usize = 32;
@@ -21,58 +19,44 @@ const MAX_DOQ_STREAMS_PER_CONN: usize = 32;
 pub(crate) struct StartedDoq {
     pub addr: SocketAddr,
     pub task: JoinHandle<()>,
-    pub endpoint: Endpoint,
 }
 
 pub(crate) fn start_doq_listener(
     config: &Arc<ArcSwap<Config>>,
     pipeline: &Arc<DnsPipeline>,
+    tls_manager: &TlsManager,
     max_connections: usize,
     idle_timeout: Duration,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<Option<StartedDoq>> {
     let cfg = config.load_full();
-    let (Some(addr), Some(cert_p), Some(key_p)) = (
-        cfg.bootstrap.listen_doq,
-        cfg.tls_cert_path.as_deref(),
-        cfg.tls_key_path.as_deref(),
-    ) else {
+    let Some(addr) = cfg.bootstrap.listen_doq else {
         return Ok(None);
     };
-    let quic_cfg = build_doq_server_config(cert_p, key_p, idle_timeout)?;
+    let Some(cert_resolver) = tls_manager.cert_resolver() else {
+        return Ok(None);
+    };
+    let quic_cfg =
+        build_doq_server_config(cert_resolver, tls_manager.session_state(), idle_timeout)?;
     let endpoint = bind_doq_endpoint(addr, quic_cfg)?;
     let bound = endpoint.local_addr()?;
     let task = tokio::spawn(run_doq_server(
-        endpoint.clone(),
+        endpoint,
         Arc::clone(config),
         Arc::clone(pipeline),
         max_connections,
         idle_timeout,
         shutdown_rx.clone(),
     ));
-    Ok(Some(StartedDoq {
-        addr: bound,
-        task,
-        endpoint,
-    }))
+    Ok(Some(StartedDoq { addr: bound, task }))
 }
 
-pub fn build_doq_server_config(
-    cert_path: &Path,
-    key_path: &Path,
+pub(crate) fn build_doq_server_config(
+    cert_resolver: Arc<dyn ResolvesServerCert>,
+    session_state: &TlsSessionState,
     idle_timeout: Duration,
 ) -> anyhow::Result<ServerConfig> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_file_iter(cert_path)?.collect::<std::result::Result<Vec<_>, _>>()?;
-    if certs.is_empty() {
-        anyhow::bail!("no certificates found in {}", cert_path.display());
-    }
-    let key = PrivateKeyDer::from_pem_file(key_path)?;
-    let mut tls_cfg = RustlsServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    tls_cfg.alpn_protocols = vec![b"doq".to_vec()];
+    let tls_cfg = build_rustls_server_config(cert_resolver, vec![b"doq".to_vec()], session_state);
 
     let quic_crypto = QuicServerConfig::try_from(tls_cfg)?;
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_crypto));

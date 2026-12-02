@@ -21,6 +21,7 @@ mod doh3;
 mod doq;
 mod dot;
 mod listeners;
+mod ocsp;
 mod split_dns_watch;
 mod tasks;
 mod tasks_cf_cdn;
@@ -76,6 +77,7 @@ pub struct RunningServer {
     retention_cleanup_task: JoinHandle<()>,
     cf_cdn_task: JoinHandle<()>,
     tls_watch_task: Option<JoinHandle<()>>,
+    ocsp_refresh_task: Option<JoinHandle<()>>,
     acme_renew_task: JoinHandle<()>,
     acme_http_task: Option<JoinHandle<()>>,
     sighup_task: Option<JoinHandle<()>>,
@@ -119,6 +121,7 @@ impl RunningServer {
         join_with_timeout(self.retention_cleanup_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.cf_cdn_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.tls_watch_task, GRACEFUL_DRAIN_TIMEOUT).await;
+        join_opt_with_timeout(self.ocsp_refresh_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.acme_renew_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.acme_http_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.sighup_task, GRACEFUL_DRAIN_TIMEOUT).await;
@@ -403,28 +406,24 @@ async fn start_web_and_tls(
     let started_doq = doq::start_doq_listener(
         config,
         pipeline,
+        tls_manager,
         tcp_max_connections,
         tcp_idle_timeout,
         shutdown_rx,
     )?;
     let (quic_addr, quic_task) = match started_doq {
-        Some(d) => {
-            tls_manager.set_doq_endpoint(Some(d.endpoint));
-            (Some(d.addr), Some(d.task))
-        }
+        Some(d) => (Some(d.addr), Some(d.task)),
         None => (None, None),
     };
 
-    let (doh3_addr, doh3_ep, doh3_task) = doh3::start_doh3_listener(
+    let (doh3_addr, doh3_task) = doh3::start_doh3_listener(
         config,
         pipeline,
+        tls_manager,
         tcp_max_connections,
         tcp_idle_timeout,
         shutdown_rx,
     )?;
-    if let Some(ep) = doh3_ep {
-        tls_manager.set_doh3_endpoint(Some(ep));
-    }
 
     let web_listener = TcpListener::bind(current_cfg.bootstrap.listen_web).await?;
     let web_addr = web_listener.local_addr()?;
@@ -539,6 +538,7 @@ struct BackgroundTasks {
     retention_cleanup: JoinHandle<()>,
     cf_cdn_speedtest: JoinHandle<()>,
     tls_watch: Option<JoinHandle<()>>,
+    ocsp_refresh: Option<JoinHandle<()>>,
     sighup: Option<JoinHandle<()>>,
 }
 
@@ -553,6 +553,8 @@ fn spawn_background_tasks(
     BackgroundTasks {
         tls_watch: tls_active
             .then(|| tasks::spawn_tls_watch_task(Arc::clone(tls_manager), shutdown_rx.clone())),
+        ocsp_refresh: tls_active
+            .then(|| tls::spawn_ocsp_refresh_task(Arc::clone(tls_manager), shutdown_rx.clone())),
         sighup: tasks::spawn_sighup_task(
             Arc::clone(&config),
             Arc::clone(&pipeline),
@@ -769,6 +771,7 @@ pub async fn spawn_server(mut config: Config) -> anyhow::Result<RunningServer> {
         retention_cleanup_task: bg.retention_cleanup,
         cf_cdn_task: bg.cf_cdn_speedtest,
         tls_watch_task: bg.tls_watch,
+        ocsp_refresh_task: bg.ocsp_refresh,
         acme_renew_task,
         acme_http_task,
         sighup_task: bg.sighup,
