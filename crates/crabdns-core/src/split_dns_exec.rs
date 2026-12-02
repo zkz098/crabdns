@@ -111,29 +111,8 @@ impl DnsPipeline {
                 {
                     return fallback_default;
                 }
-                let (merged_policy, cache_scope) = match policy {
-                    Some(p) => {
-                        let key = (m.target.target_uid, p.policy_uid);
-                        if let Some(cached) = self.split_client_policy_cache.get(&key) {
-                            (Arc::clone(&cached.0), Some(Arc::clone(&cached.1)))
-                        } else {
-                            let merged = Arc::new(m.target.policy.merge_over(&p.upstream_policy));
-                            let scope: Arc<str> = match p.upstream_policy_scope.as_deref() {
-                                Some(cs) => Arc::from(format!("{}:{cs}", m.target.scope)),
-                                None => Arc::clone(&m.target.scope),
-                            };
-                            if self.split_client_policy_cache.len() < 4096 {
-                                self.split_client_policy_cache
-                                    .insert(key, (Arc::clone(&merged), Arc::clone(&scope)));
-                            }
-                            (merged, Some(scope))
-                        }
-                    }
-                    None => (
-                        Arc::clone(&m.target.policy),
-                        Some(Arc::clone(&m.target.scope)),
-                    ),
-                };
+                let (merged_policy, cache_scope) =
+                    self.merge_fast_split_client_policy(m.target, policy);
                 return FastResolvedRoute {
                     pool: Arc::clone(&m.target.pool),
                     cache_scope,
@@ -184,6 +163,30 @@ impl DnsPipeline {
         }
 
         fallback_default
+    }
+
+    fn merge_fast_split_client_policy(
+        &self,
+        target: &RouteTarget,
+        policy: Option<&ResolvedClientPolicy>,
+    ) -> (Arc<CompiledUpstreamPolicy>, Option<Arc<str>>) {
+        let Some(p) = policy else {
+            return (Arc::clone(&target.policy), Some(Arc::clone(&target.scope)));
+        };
+        let key = (target.target_uid, p.policy_uid);
+        if let Some(cached) = self.split_client_policy_cache.get(&key) {
+            return (Arc::clone(&cached.0), Some(Arc::clone(&cached.1)));
+        }
+        let merged = Arc::new(target.policy.merge_over(&p.upstream_policy));
+        let scope: Arc<str> = match p.upstream_policy_scope.as_deref() {
+            Some(cs) => Arc::from(format!("{}:{cs}", target.scope)),
+            None => Arc::clone(&target.scope),
+        };
+        if self.split_client_policy_cache.len() < 4096 {
+            self.split_client_policy_cache
+                .insert(key, (Arc::clone(&merged), Arc::clone(&scope)));
+        }
+        (merged, Some(scope))
     }
 
     fn default_route(&self, policy: Option<&ResolvedClientPolicy>) -> ResolvedUpstreamRoute {

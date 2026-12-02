@@ -163,10 +163,15 @@ mod udp_batch {
                 (0..BATCH_SIZE).map(|_| Vec::with_capacity(512)).collect();
             // SAFETY: C POD structs (`iovec`, `sockaddr_storage`, `mmsghdr`) are valid when zero-initialized.
             let mut recv_iov: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // SAFETY: `sockaddr_storage` is a C POD struct valid when zero-initialized.
             let recv_addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // SAFETY: `mmsghdr` is a C POD struct valid when zero-initialized.
             let recv_hdrs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // SAFETY: `iovec` is a C POD struct valid when zero-initialized.
             let send_iov: [libc::iovec; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // SAFETY: `sockaddr_storage` is a C POD struct valid when zero-initialized.
             let send_addrs: [libc::sockaddr_storage; BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // SAFETY: `mmsghdr` is a C POD struct valid when zero-initialized.
             let send_hdrs: [libc::mmsghdr; BATCH_SIZE] = unsafe { std::mem::zeroed() };
             let zero_peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
@@ -285,17 +290,17 @@ mod udp_batch {
     fn storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
         match i32::from(storage.ss_family) {
             libc::AF_INET => {
+                let p: *const libc::sockaddr_in = (&raw const *storage).cast();
                 // SAFETY: `ss_family == AF_INET` guarantees the storage holds a `sockaddr_in`.
-                let sa: libc::sockaddr_in =
-                    unsafe { std::ptr::read_unaligned((&raw const *storage).cast()) };
+                let sa = unsafe { std::ptr::read_unaligned(p) };
                 let ip = Ipv4Addr::from(sa.sin_addr.s_addr.to_ne_bytes());
                 let port = u16::from_be(sa.sin_port);
                 Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
             }
             libc::AF_INET6 => {
+                let p: *const libc::sockaddr_in6 = (&raw const *storage).cast();
                 // SAFETY: `ss_family == AF_INET6` guarantees the storage holds a `sockaddr_in6`.
-                let sa: libc::sockaddr_in6 =
-                    unsafe { std::ptr::read_unaligned((&raw const *storage).cast()) };
+                let sa = unsafe { std::ptr::read_unaligned(p) };
                 let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
                 let port = u16::from_be(sa.sin6_port);
                 Some(SocketAddr::V6(SocketAddrV6::new(

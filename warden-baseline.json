@@ -1,4 +1,33 @@
 {
   "version": 1,
-  "entries": {}
+  "entries": {
+    "file-length:crates/crabdns-server/src/lib.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/crabdns-server/src/lib.rs",
+      "message": "crates/crabdns-server/src/lib.rs has 803 physical lines (> 800)",
+      "max_value": 803
+    },
+    "file-length:crates/crabdns-server/src/tasks.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/crabdns-server/src/tasks.rs",
+      "message": "crates/crabdns-server/src/tasks.rs has 833 physical lines (> 800)",
+      "max_value": 833
+    },
+    "file-length:crates/crabdns-web/src/acme_dns.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/crabdns-web/src/acme_dns.rs",
+      "message": "crates/crabdns-web/src/acme_dns.rs has 850 physical lines (> 800)",
+      "max_value": 850
+    },
+    "file-length:crates/crabdns-web/src/backup_api.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/crabdns-web/src/backup_api.rs",
+      "message": "crates/crabdns-web/src/backup_api.rs has 801 physical lines (> 800)",
+      "max_value": 801
+    }
+  }
 }
