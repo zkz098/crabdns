@@ -218,11 +218,13 @@ impl DnsPipeline {
         (resp_bytes, parsed_msg)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn maybe_synthesize_dns64(
         &self,
         request: &Message,
         meta: &LogMeta,
         upstream: &UpstreamPool,
+        use_recursor: bool,
         dns64_on: bool,
         resp_bytes: Vec<u8>,
         parsed_msg: Option<Message>,
@@ -252,11 +254,23 @@ impl DnsPipeline {
             return Ok((resp_bytes, parsed_msg, false));
         };
 
-        let budget = upstream.query_budget();
-        let Ok(Ok((a_resp_bytes, _))) =
-            tokio::time::timeout(budget, upstream.exchange(&a_query_bytes)).await
-        else {
-            return Ok((resp_bytes, parsed_msg, false));
+        let a_resp_bytes = if use_recursor && let Some(rec) = self.recursor.load_full() {
+            let budget = rec
+                .timeout()
+                .saturating_add(std::time::Duration::from_millis(250));
+            let Ok(Ok((bytes, _))) = tokio::time::timeout(budget, rec.query_message(&a_req)).await
+            else {
+                return Ok((resp_bytes, parsed_msg, false));
+            };
+            bytes
+        } else {
+            let budget = upstream.query_budget();
+            let Ok(Ok((bytes, _))) =
+                tokio::time::timeout(budget, upstream.exchange(&a_query_bytes)).await
+            else {
+                return Ok((resp_bytes, parsed_msg, false));
+            };
+            bytes
         };
         let Ok(a_msg) = Message::from_vec(&a_resp_bytes) else {
             return Ok((resp_bytes, parsed_msg, false));
@@ -316,6 +330,7 @@ impl DnsPipeline {
         request: &Message,
         meta: &LogMeta,
         upstream: &UpstreamPool,
+        use_recursor: bool,
         flags: PolicyFlags,
         resp_bytes: Vec<u8>,
         parsed_msg: Option<Message>,
@@ -346,6 +361,7 @@ impl DnsPipeline {
                     request,
                     meta,
                     upstream,
+                    use_recursor,
                     flags.dns64_on,
                     resp_bytes,
                     parsed_msg,
@@ -449,6 +465,7 @@ impl DnsPipeline {
         meta: &LogMeta,
         policy: Option<&ResolvedClientPolicy>,
         upstream: &UpstreamPool,
+        use_recursor: bool,
         _is_local_route: bool,
         decision: &FilterDecision,
         flags: PolicyFlags,
@@ -504,6 +521,7 @@ impl DnsPipeline {
             request,
             meta,
             upstream,
+            use_recursor,
             flags,
             resp_bytes,
             parsed_msg,

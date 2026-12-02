@@ -237,6 +237,7 @@ impl DnsPipeline {
                     meta,
                     policy.as_deref(),
                     &route.pool,
+                    route.use_recursor,
                     &cache_key,
                     &decision,
                     flags,
@@ -511,6 +512,7 @@ impl DnsPipeline {
         meta: &LogMeta,
         policy: Option<&ResolvedClientPolicy>,
         upstream: &Arc<UpstreamPool>,
+        use_recursor: bool,
         cache_key: &CacheKey,
         decision: &FilterDecision,
         flags: PolicyFlags,
@@ -527,8 +529,14 @@ impl DnsPipeline {
                 cache_key.ecs_subnet,
                 flags.dnssec_on,
             );
+            let recursor = if use_recursor {
+                self.recursor.load_full()
+            } else {
+                None
+            };
             self.spawn_background_refresh(
                 Arc::clone(upstream),
+                recursor,
                 refresh_wire,
                 cache_key.clone(),
                 flags.dnssec_on,
@@ -588,6 +596,7 @@ impl DnsPipeline {
                 request,
                 meta,
                 upstream,
+                use_recursor,
                 flags,
                 hit.wire_bytes,
                 parsed_hit,
@@ -700,7 +709,15 @@ impl DnsPipeline {
         flags: PolicyFlags,
         global_ecs: &EcsConfig,
     ) -> Result<Vec<u8>> {
-        let query_budget = route.query_budget();
+        let mut query_budget = route.query_budget();
+        if route.use_recursor
+            && let Some(rec) = self.recursor.load_full()
+        {
+            query_budget = query_budget.max(
+                rec.timeout()
+                    .saturating_add(std::time::Duration::from_millis(250)),
+            );
+        }
         let (resp_bytes, upstream_label, parsed_msg) =
             match self.inflight.acquire(cache_key.clone()) {
                 FlightRole::Leader(guard) => {
@@ -741,6 +758,7 @@ impl DnsPipeline {
             meta,
             policy,
             &route.pool,
+            route.use_recursor,
             route.is_local_route,
             decision,
             flags,

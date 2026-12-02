@@ -31,6 +31,7 @@ mod pipeline_local;
 mod pipeline_post;
 mod pipeline_types;
 pub mod recursor;
+pub mod recursor_probe;
 pub mod rrl;
 pub mod safesearch;
 pub mod security;
@@ -90,9 +91,10 @@ pub use pipeline::{
 };
 pub use pipeline_fast::UdpFastOutcome;
 pub use recursor::{
-    BuiltinRecursor, RECURSIVE_UPSTREAM_LABEL, RecursiveConfig, RecursiveQnameMinimization,
-    RootProbeReport, RootServerProbeResult, probe_root_servers,
+    BuiltinRecursor, RECURSIVE_UPSTREAM_LABEL, RecursiveConfig, RecursiveIpMode,
+    RecursiveQnameMinimization, RecursorQueryError, RecursorStats,
 };
+pub use recursor_probe::{RootProbeReport, RootServerProbeResult, probe_root_servers};
 pub use rrl::{ResponseRateLimiter, RrlCategory, RrlConfig, RrlDecision};
 pub use safesearch::SafeSearchConfig;
 pub use split_dns::SplitUpstreamRouter;

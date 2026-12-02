@@ -134,9 +134,22 @@ impl DnsPipeline {
             .store(Arc::new(BlockedServicesMatcher::new(config)));
     }
 
+    pub fn build_recursor(
+        &self,
+        config: &RecursiveConfig,
+        timeout_ms: u64,
+    ) -> Result<BuiltinRecursor> {
+        BuiltinRecursor::new_with_dnssec(
+            config,
+            timeout_ms,
+            Some(self.dnssec_validator.trust_anchors()),
+            self.dnssec_validator.ntas(),
+        )
+    }
+
     pub fn set_recursive(&self, config: &RecursiveConfig, timeout_ms: u64) -> Result<()> {
         if config.enabled {
-            let built = BuiltinRecursor::new(config, timeout_ms)?;
+            let built = self.build_recursor(config, timeout_ms)?;
             self.recursor.store(Some(Arc::new(built)));
         } else {
             self.recursor.store(None);

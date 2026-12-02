@@ -333,7 +333,7 @@ impl DnsPipeline {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn try_fast_cache(
         &self,
         raw_query: &[u8],
@@ -404,7 +404,14 @@ impl DnsPipeline {
                 dnssec_do: false,
                 upstream_scope: route.cache_scope.as_deref().map(str::to_string),
             };
-            self.trigger_fast_background_refresh(raw_query, ecs_subnet, &upstream, cache_key);
+            let recursor = if route.use_recursor {
+                self.recursor.load_full()
+            } else {
+                None
+            };
+            self.trigger_fast_background_refresh(
+                raw_query, ecs_subnet, &upstream, recursor, cache_key,
+            );
         }
 
         let block_mode = policy
@@ -449,6 +456,7 @@ impl DnsPipeline {
         raw_query: &[u8],
         ecs_subnet: Option<(IpAddr, u8)>,
         upstream: &Arc<UpstreamPool>,
+        recursor: Option<Arc<crate::recursor::BuiltinRecursor>>,
         cache_key: CacheKey,
     ) {
         let refresh_wire = if let Some(subnet) = ecs_subnet {
@@ -460,7 +468,14 @@ impl DnsPipeline {
         } else {
             raw_query.to_vec()
         };
-        self.spawn_background_refresh(Arc::clone(upstream), refresh_wire, cache_key, false, false);
+        self.spawn_background_refresh(
+            Arc::clone(upstream),
+            recursor,
+            refresh_wire,
+            cache_key,
+            false,
+            false,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

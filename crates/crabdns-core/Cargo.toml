@@ -28,6 +28,7 @@ h3-quinn.workspace = true
 hickory-proto.workspace = true
 hickory-resolver.workspace = true
 http.workspace = true
+ipnet.workspace = true
 moka.workspace = true
 quinn.workspace = true
 regex.workspace = true

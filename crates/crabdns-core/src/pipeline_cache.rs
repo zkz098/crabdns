@@ -76,6 +76,7 @@ impl DnsPipeline {
     pub(crate) fn spawn_background_refresh(
         &self,
         upstream: Arc<UpstreamPool>,
+        recursor: Option<Arc<crate::recursor::BuiltinRecursor>>,
         query_wire: Vec<u8>,
         key: CacheKey,
         dnssec_on: bool,
@@ -87,7 +88,10 @@ impl DnsPipeline {
             return;
         };
         let validator = Arc::clone(&self.dnssec_validator);
-        let budget = upstream.query_budget();
+        let budget = recursor.as_ref().map_or_else(
+            || upstream.query_budget(),
+            |r| r.timeout().saturating_add(Duration::from_millis(250)),
+        );
         tokio::spawn(async move {
             let _permit = permit;
             let mut guard = RefreshGuard {
@@ -95,6 +99,16 @@ impl DnsPipeline {
                 key,
                 inserted: false,
             };
+            if let Some(rec) = recursor {
+                let Ok(Ok((resp_bytes, _))) =
+                    tokio::time::timeout(budget, rec.query_raw(&query_wire)).await
+                else {
+                    return;
+                };
+                guard.inserted =
+                    cache_upstream_response(&guard.cache, guard.key.clone(), &resp_bytes);
+                return;
+            }
             let Ok(Ok((mut resp_bytes, _))) =
                 tokio::time::timeout(budget, upstream.exchange(&query_wire)).await
             else {

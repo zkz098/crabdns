@@ -470,14 +470,7 @@ pub async fn update_config(
     }
     apply_acme_updates(&mut next, acme_updates)?;
 
-    let next_recursor = if next.recursive.enabled {
-        Some(Arc::new(
-            crabdns_core::BuiltinRecursor::new(&next.recursive, payload.upstream_timeout_ms)
-                .map_err(|err| bad_request(err.to_string()))?,
-        ))
-    } else {
-        None
-    };
+    let next_recursor = build_recursor_update(&current, &next, payload.upstream_timeout_ms)?;
 
     if (next.tls_cert_path != current.tls_cert_path || next.tls_key_path != current.tls_key_path)
         && let Some(reloader) = &state.app.tls_reloader
@@ -629,6 +622,39 @@ async fn compile_clients_for_config(
     .map_err(|err| bad_request(err.to_string()))
 }
 
+enum RecursorUpdate {
+    Unchanged,
+    Disable,
+    Replace(Arc<crabdns_core::BuiltinRecursor>),
+}
+
+fn build_recursor_update(
+    current: &crabdns_core::Config,
+    next: &crabdns_core::Config,
+    timeout_ms: u64,
+) -> std::result::Result<RecursorUpdate, (StatusCode, Json<serde_json::Value>)> {
+    let recursor_changed = next.recursive != current.recursive
+        || (next.recursive.enabled && next.upstream_timeout_ms != current.upstream_timeout_ms)
+        || (next.recursive.enabled
+            && next.recursive.dnssec_validate
+            && (next.dnssec_trust_anchors != current.dnssec_trust_anchors
+                || next.dnssec_ntas != current.dnssec_ntas));
+    if !recursor_changed {
+        return Ok(RecursorUpdate::Unchanged);
+    }
+    if !next.recursive.enabled {
+        return Ok(RecursorUpdate::Disable);
+    }
+    let rec = crabdns_core::BuiltinRecursor::new_with_dnssec_config(
+        &next.recursive,
+        timeout_ms,
+        &next.dnssec_trust_anchors,
+        &next.dnssec_ntas,
+    )
+    .map_err(|err| bad_request(err.to_string()))?;
+    Ok(RecursorUpdate::Replace(Arc::new(rec)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_pipeline_and_cache_updates(
     state: &RouterState,
@@ -641,7 +667,7 @@ fn apply_pipeline_and_cache_updates(
     next_split_dns: SplitUpstreamRouter,
     next_private_ptr: PrivatePtrRouter,
     next_clients: ClientRegistry,
-    next_recursor: Option<Arc<crabdns_core::BuiltinRecursor>>,
+    next_recursor: RecursorUpdate,
     hosts_table_opt: Option<HostsTable>,
     dhcp_table_opt: Option<DhcpLeaseTable>,
     cache_size: u64,
@@ -686,7 +712,11 @@ fn apply_pipeline_and_cache_updates(
     pipe.set_rdns_enabled(next.rdns_enabled);
     pipe.set_safesearch(next.safesearch.clone());
     pipe.set_blocked_services(next.blocked_services.clone());
-    pipe.swap_recursor(next_recursor);
+    match next_recursor {
+        RecursorUpdate::Unchanged => {}
+        RecursorUpdate::Disable => pipe.swap_recursor(None),
+        RecursorUpdate::Replace(rec) => pipe.swap_recursor(Some(rec)),
+    }
     let _ = pipe.reload_dns64(next.dns64_enabled, &next.dns64_prefixes);
     pipe.set_svcb_sanitization(next.svcb_strip_ech, next.svcb_strip_hints);
     pipe.reload_cf_cdn(next.cf_cdn.clone());

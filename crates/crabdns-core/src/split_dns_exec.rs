@@ -12,6 +12,7 @@ use crate::edns::{EcsConfig, resolve_ecs_subnet};
 use crate::lan::is_private_ptr_domain;
 use crate::pipeline::{DnsPipeline, QueryProtocol};
 use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
+use crate::recursor::{RECURSIVE_UPSTREAM_LABEL, RecursorQueryError};
 use crate::split_dns::{
     CompiledResponseIpRule, RouteTarget, SplitQueryContext, next_route_target_uid,
 };
@@ -21,6 +22,7 @@ pub(crate) struct FastResolvedRoute {
     pub pool: Arc<UpstreamPool>,
     pub cache_scope: Option<Arc<str>>,
     pub is_local_route: bool,
+    pub use_recursor: bool,
     pub upstream_policy: Option<Arc<CompiledUpstreamPolicy>>,
 }
 
@@ -80,6 +82,7 @@ impl DnsPipeline {
                 pool: Arc::clone(pool),
                 cache_scope: None,
                 is_local_route: true,
+                use_recursor: false,
                 upstream_policy: policy.map(|p| Arc::clone(&p.upstream_policy)),
             };
         }
@@ -89,6 +92,7 @@ impl DnsPipeline {
                 pool: self.upstream.load_full(),
                 cache_scope: policy.and_then(|p| p.upstream_policy_scope.clone()),
                 is_local_route: false,
+                use_recursor: policy.is_none_or(|p| p.upstream_pool.is_none()),
                 upstream_policy: policy.map(|p| Arc::clone(&p.upstream_policy)),
             });
 
@@ -117,6 +121,7 @@ impl DnsPipeline {
                     pool: Arc::clone(&m.target.pool),
                     cache_scope,
                     is_local_route: m.target.is_local_route,
+                    use_recursor: false,
                     upstream_policy: Some(merged_policy),
                 };
             }
@@ -308,6 +313,32 @@ impl DnsPipeline {
         })
     }
 
+    pub(crate) async fn exchange_primary_target(
+        &self,
+        route: &ResolvedUpstreamRoute,
+        request: &Message,
+        primary_query: &[u8],
+        domain: &str,
+        primary_flags: PolicyFlags,
+    ) -> std::result::Result<(Vec<u8>, String), ExchangeError> {
+        if route.use_recursor
+            && let Some(recursor) = self.recursor.load_full()
+        {
+            return recursor
+                .query_message(request)
+                .await
+                .map_err(|err| match err {
+                    RecursorQueryError::DnssecBogus(_) => {
+                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
+                    }
+                    other => ExchangeError::UpstreamFailed(other.to_string()),
+                });
+        }
+
+        self.exchange_and_validate(&route.pool, primary_query, domain, primary_flags)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_route_exchange(
         &self,
@@ -340,9 +371,14 @@ impl DnsPipeline {
             && let Some(recursor) = self.recursor.load_full()
         {
             return recursor
-                .query_raw(primary_query)
+                .query_message(request)
                 .await
-                .map_err(|e| ExchangeError::UpstreamFailed(e.to_string()));
+                .map_err(|err| match err {
+                    RecursorQueryError::DnssecBogus(_) => {
+                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
+                    }
+                    other => ExchangeError::UpstreamFailed(other.to_string()),
+                });
         }
 
         let primary_res = self
@@ -423,7 +459,7 @@ impl DnsPipeline {
             .or_else(|| route.fallbacks.first())
         else {
             return self
-                .exchange_and_validate(&route.pool, primary_query, &meta.domain, primary_flags)
+                .exchange_primary_target(route, request, primary_query, &meta.domain, primary_flags)
                 .await;
         };
 
@@ -445,17 +481,8 @@ impl DnsPipeline {
                 .await;
         }
 
-        if route.use_recursor
-            && let Some(recursor) = self.recursor.load_full()
-        {
-            return recursor
-                .query_raw(primary_query)
-                .await
-                .map_err(|e| ExchangeError::UpstreamFailed(e.to_string()));
-        }
-
         let primary_res = self
-            .exchange_and_validate(&route.pool, primary_query, &meta.domain, primary_flags)
+            .exchange_primary_target(route, request, primary_query, &meta.domain, primary_flags)
             .await;
 
         let primary_ok = match primary_res {
@@ -519,8 +546,9 @@ impl DnsPipeline {
         primary_flags: PolicyFlags,
         global_ecs: &EcsConfig,
     ) -> std::result::Result<(Vec<u8>, String), ExchangeError> {
-        let mut primary_fut = Box::pin(self.exchange_and_validate(
-            &route.pool,
+        let mut primary_fut = Box::pin(self.exchange_primary_target(
+            route,
+            request,
             primary_query,
             &meta.domain,
             primary_flags,
@@ -641,6 +669,7 @@ fn build_fast_client_route(policy: Option<&ResolvedClientPolicy>) -> Option<Fast
                 .unwrap_or_else(|| Arc::from(scope.as_str())),
         ),
         is_local_route: pool.has_private_endpoint(),
+        use_recursor: false,
         upstream_policy: Some(Arc::clone(&p.upstream_policy)),
     })
 }

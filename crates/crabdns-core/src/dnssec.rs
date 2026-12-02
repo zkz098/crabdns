@@ -107,6 +107,14 @@ impl DnssecValidator {
         self.auto_rollover.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn trust_anchors(&self) -> Arc<TrustAnchors> {
+        self.trust_anchors.load_full()
+    }
+
+    pub(crate) fn ntas(&self) -> Arc<NtaList> {
+        self.ntas.load_full()
+    }
+
     /// Atomically reloads root trust anchors and RFC 7646 Negative Trust Anchors,
     /// invalidating cached zone keys so changes take effect immediately.
     pub fn reload_anchors(&self, trust_anchor_lines: &[String], ntas: &[DnssecNta]) -> Result<()> {
