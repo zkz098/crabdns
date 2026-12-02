@@ -126,6 +126,10 @@ impl DnsPipeline {
     }
 
     pub fn set_blocked_services(&self, config: BlockedServicesConfig) {
+        self.blocked_services_enabled.store(
+            config.enabled && !config.services.is_empty(),
+            Ordering::Relaxed,
+        );
         self.blocked_services
             .store(Arc::new(BlockedServicesMatcher::new(config)));
     }

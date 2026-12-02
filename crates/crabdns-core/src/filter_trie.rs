@@ -6,6 +6,15 @@ use foldhash::fast::RandomState;
 use crate::filter_rules::{FilterQueryContext, RewriteAction, RuleConditions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleBucket {
+    ImportantAllow = 0,
+    ImportantBlock = 1,
+    Allow = 2,
+    Rewrite = 3,
+    Block = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatchScope {
     Exact,
     DomainAndSubdomains,
@@ -14,6 +23,7 @@ pub(crate) enum MatchScope {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuleMeta {
+    pub bucket: RuleBucket,
     pub rule_text: String,
     pub scope: MatchScope,
     pub rewrite: Option<RewriteAction>,
@@ -166,7 +176,10 @@ impl TrieBuilder {
         }
         let rules = &mut self.nodes[current_idx].rules;
         if let Some(pos) = rules.iter().position(|r| {
-            r.scope == meta.scope && r.rewrite == meta.rewrite && r.conditions == meta.conditions
+            r.bucket == meta.bucket
+                && r.scope == meta.scope
+                && r.rewrite == meta.rewrite
+                && r.conditions == meta.conditions
         }) {
             rules.remove(pos);
             rules.push(meta);
@@ -255,19 +268,25 @@ impl FlatTrie {
         }
     }
 
-    pub(crate) fn match_label_ids<'a>(
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Single-pass traversal across all 5 rule buckets (`ImportantAllow`, `ImportantBlock`,
+    /// `Allow`, `Rewrite`, `Block`).
+    pub(crate) fn match_label_ids_unified<'a>(
         &'a self,
         label_ids: &[Option<u32>],
         clean_domain: &str,
         ctx: &FilterQueryContext<'_>,
-        prefer_rewrite_qtype: bool,
-    ) -> Option<&'a RuleMeta> {
+    ) -> [Option<&'a RuleMeta>; 5] {
+        let mut best: [Option<&'a RuleMeta>; 5] = [None; 5];
         if self.nodes.is_empty() || label_ids.is_empty() {
-            return None;
+            return best;
         }
         let mut current_idx = 0_usize;
-        let mut best: Option<&RuleMeta> = None;
-        let mut best_qtype_hit = false;
+        let mut best_rewrite_qtype_hit = false;
         let last_pos = label_ids.len() - 1;
 
         for (idx, maybe_id) in label_ids.iter().enumerate() {
@@ -294,13 +313,17 @@ impl FlatTrie {
                 if !scope_matches || !meta.conditions.matches(ctx, clean_domain) {
                     continue;
                 }
-                let qtype_hit = prefer_rewrite_qtype
-                    && ctx.qtype.is_some_and(|qt| {
+                let b = meta.bucket as usize;
+                if meta.bucket == RuleBucket::Rewrite {
+                    let qtype_hit = ctx.qtype.is_some_and(|qt| {
                         meta.rewrite.as_ref().is_some_and(|r| r.matches_qtype(qt))
                     });
-                if best.is_none() || qtype_hit || !best_qtype_hit {
-                    best = Some(meta);
-                    best_qtype_hit = qtype_hit;
+                    if best[b].is_none() || qtype_hit || !best_rewrite_qtype_hit {
+                        best[b] = Some(meta);
+                        best_rewrite_qtype_hit = qtype_hit;
+                    }
+                } else {
+                    best[b] = Some(meta);
                 }
             }
         }

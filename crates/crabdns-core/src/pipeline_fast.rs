@@ -154,7 +154,7 @@ impl DnsPipeline {
         self.dns_cookies.is_enabled()
             || self.dns_cookies.require_valid()
             || self.dnssec_enabled.load(Ordering::Relaxed)
-            || self.dns64.load().enabled
+            || self.dns64_enabled.load(Ordering::Relaxed)
     }
 
     fn query_requires_slow_path(&self, q: &FastQuery) -> bool {
@@ -175,7 +175,7 @@ impl DnsPipeline {
         }
         let qtype = RecordType::from(q.qtype);
         let clean = q.clean_domain();
-        if self.ddr_config.load().enabled && is_ddr_query(clean, qtype) {
+        if self.ddr_enabled.load(Ordering::Relaxed) && is_ddr_query(clean, qtype) {
             return true;
         }
         if self.hosts_enabled.load(Ordering::Relaxed)
@@ -221,7 +221,9 @@ impl DnsPipeline {
         client_ip: IpAddr,
     ) -> (Option<Arc<ResolvedClientPolicy>>, Option<String>) {
         let policy = self.match_client_policy(client_ip, None);
-        let unconfigured_name = if policy.is_none() {
+        let unconfigured_name = if policy.is_none()
+            && (self.log_tx.is_some() || self.filter.has_client_conditions())
+        {
             self.resolve_unconfigured_client_name(client_ip).0
         } else {
             None
@@ -289,11 +291,14 @@ impl DnsPipeline {
         explicitly_allowed: bool,
     ) -> bool {
         if !explicitly_allowed && !blocking_disabled {
-            let matcher = self.blocked_services.load();
             let client_override = policy.and_then(|p| p.blocked_services.as_deref());
-            if matcher
-                .match_domain(clean_domain, client_override)
-                .is_some()
+            if (self.blocked_services_enabled.load(Ordering::Relaxed)
+                || client_override.is_some_and(|s| !s.is_empty()))
+                && self
+                    .blocked_services
+                    .load()
+                    .match_domain(clean_domain, client_override)
+                    .is_some()
             {
                 return true;
             }
@@ -309,9 +314,11 @@ impl DnsPipeline {
                     | RecordType::SVCB
             )
         {
-            let cfg = self.safesearch.load();
             let client_override = policy.and_then(|p| p.safesearch_enabled);
-            if match_safesearch(&cfg, clean_domain, client_override).is_some() {
+            if (self.safesearch_enabled.load(Ordering::Relaxed)
+                || client_override == Some(true))
+                && match_safesearch(&self.safesearch.load(), clean_domain, client_override).is_some()
+            {
                 return true;
             }
         }

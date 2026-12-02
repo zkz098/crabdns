@@ -169,7 +169,12 @@ fn extract_cached_meta(wire: &[u8]) -> ExtractedMeta {
             has_rebinding_ip: false,
         };
     };
-    let answer_summaries = extract_answer_summaries_msg(&msg).into_boxed_slice();
+    extract_cached_meta_msg(wire, &msg)
+}
+
+fn extract_cached_meta_msg(wire: &[u8], msg: &Message) -> ExtractedMeta {
+    let rcode_str = rcode_from_wire(wire);
+    let answer_summaries = extract_answer_summaries_msg(msg).into_boxed_slice();
     let mut cnames = Vec::new();
     for answer in &msg.answers {
         if let RData::CNAME(cname) = &answer.data {
@@ -180,7 +185,7 @@ fn extract_cached_meta(wire: &[u8]) -> ExtractedMeta {
             }
         }
     }
-    let has_rebinding_ip = contains_rebinding_ip_msg(&msg);
+    let has_rebinding_ip = contains_rebinding_ip_msg(msg);
     ExtractedMeta {
         answer_summaries,
         cname_targets: cnames.into_boxed_slice(),
@@ -435,10 +440,32 @@ impl DnsCache {
     }
 
     pub fn insert(&self, key: CacheKey, wire_bytes: Vec<u8>, ttl_secs: u32) {
+        let meta = extract_cached_meta(&wire_bytes);
+        self.insert_with_meta(key, wire_bytes, meta, ttl_secs);
+    }
+
+    /// Inserts an entry reusing an already-parsed `Message` to avoid double-parsing `wire_bytes`.
+    pub fn insert_with_msg(
+        &self,
+        key: CacheKey,
+        wire_bytes: Vec<u8>,
+        msg: &Message,
+        ttl_secs: u32,
+    ) {
+        let meta = extract_cached_meta_msg(&wire_bytes, msg);
+        self.insert_with_meta(key, wire_bytes, meta, ttl_secs);
+    }
+
+    fn insert_with_meta(
+        &self,
+        key: CacheKey,
+        wire_bytes: Vec<u8>,
+        meta: ExtractedMeta,
+        ttl_secs: u32,
+    ) {
         let clamped_ttl = ttl_secs.clamp(self.min_ttl_secs, self.max_ttl_secs);
         let ttl_offsets: Box<[(usize, u32)]> =
             scan_rr_ttl_offsets(&wire_bytes, self.min_ttl_secs, clamped_ttl).into_boxed_slice();
-        let meta = extract_cached_meta(&wire_bytes);
         self.inner.insert(
             InternalCacheKey::from_cache_key(&key),
             Arc::new(CachedEntry {

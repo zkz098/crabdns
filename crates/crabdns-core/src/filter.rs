@@ -10,7 +10,7 @@ use crate::filter_rules::{
     FilterQueryContext, RewriteAction, RuleConditions, compile_safe_regex, is_valid_domain_token,
     parse_modifiers, parse_regex_rule,
 };
-use crate::filter_trie::{FlatTrie, LabelInterner, MatchScope, RuleMeta, TrieBuilder};
+use crate::filter_trie::{FlatTrie, LabelInterner, MatchScope, RuleBucket, RuleMeta, TrieBuilder};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterAction {
@@ -42,15 +42,6 @@ struct RegexRule {
     rewrite: Option<RewriteAction>,
     conditions: RuleConditions,
     source_id: u32,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum RuleBucket {
-    ImportantAllow,
-    ImportantBlock,
-    Allow,
-    Block,
-    Rewrite,
 }
 
 fn classify_bucket(is_allow: bool, is_important: bool, has_rewrite: bool) -> RuleBucket {
@@ -179,34 +170,28 @@ fn parse_hosts_or_bare_line(line: &str) -> Vec<ParsedLine> {
 #[derive(Debug, Default)]
 struct RuleSetBuilder {
     interner: LabelInterner,
-    important_allows: TrieBuilder,
-    important_blocks: TrieBuilder,
-    allows: TrieBuilder,
-    blocks: TrieBuilder,
-    rewrites: TrieBuilder,
+    trie: TrieBuilder,
     regex_important_allows: Vec<RegexRule>,
     regex_important_blocks: Vec<RegexRule>,
     regex_allows: Vec<RegexRule>,
     regex_blocks: Vec<RegexRule>,
     regex_rewrites: Vec<RegexRule>,
     list_names: Vec<String>,
+    has_client_conditions: bool,
     stats: FilterStats,
 }
 
 #[derive(Debug, Default)]
 struct RuleSet {
     interner: LabelInterner,
-    important_allows: FlatTrie,
-    important_blocks: FlatTrie,
-    allows: FlatTrie,
-    blocks: FlatTrie,
-    rewrites: FlatTrie,
+    trie: FlatTrie,
     regex_important_allows: Vec<RegexRule>,
     regex_important_blocks: Vec<RegexRule>,
     regex_allows: Vec<RegexRule>,
     regex_blocks: Vec<RegexRule>,
     regex_rewrites: Vec<RegexRule>,
     list_names: Vec<String>,
+    has_client_conditions: bool,
     stats: FilterStats,
 }
 
@@ -228,29 +213,20 @@ impl RuleSetBuilder {
                     rewrite,
                     conditions,
                 } => {
+                    if !conditions.positive_clients.is_empty()
+                        || !conditions.negative_clients.is_empty()
+                    {
+                        self.has_client_conditions = true;
+                    }
                     let meta = RuleMeta {
+                        bucket,
                         rule_text: raw,
                         scope,
                         rewrite,
                         conditions,
                         source_id,
                     };
-                    let inserted = match bucket {
-                        RuleBucket::ImportantAllow => {
-                            self.important_allows
-                                .insert(&mut self.interner, &domain, meta)
-                        }
-                        RuleBucket::Allow => self.allows.insert(&mut self.interner, &domain, meta),
-                        RuleBucket::ImportantBlock => {
-                            self.important_blocks
-                                .insert(&mut self.interner, &domain, meta)
-                        }
-                        RuleBucket::Block => self.blocks.insert(&mut self.interner, &domain, meta),
-                        RuleBucket::Rewrite => {
-                            self.rewrites.insert(&mut self.interner, &domain, meta)
-                        }
-                    };
-                    if inserted {
+                    if self.trie.insert(&mut self.interner, &domain, meta) {
                         self.record_bucket_stat(bucket);
                     }
                 }
@@ -264,6 +240,11 @@ impl RuleSetBuilder {
                     let Some(regex) = compile_safe_regex(&pattern) else {
                         continue;
                     };
+                    if !conditions.positive_clients.is_empty()
+                        || !conditions.negative_clients.is_empty()
+                    {
+                        self.has_client_conditions = true;
+                    }
                     self.record_bucket_stat(bucket);
                     let rule = RegexRule {
                         regex,
@@ -296,17 +277,14 @@ impl RuleSetBuilder {
     fn finish(self) -> RuleSet {
         RuleSet {
             interner: self.interner,
-            important_allows: self.important_allows.freeze(),
-            important_blocks: self.important_blocks.freeze(),
-            allows: self.allows.freeze(),
-            blocks: self.blocks.freeze(),
-            rewrites: self.rewrites.freeze(),
+            trie: self.trie.freeze(),
             regex_important_allows: self.regex_important_allows,
             regex_important_blocks: self.regex_important_blocks,
             regex_allows: self.regex_allows,
             regex_blocks: self.regex_blocks,
             regex_rewrites: self.regex_rewrites,
             list_names: self.list_names,
+            has_client_conditions: self.has_client_conditions,
             stats: self.stats,
         }
     }
@@ -350,23 +328,24 @@ impl RuleSet {
         fallback
     }
 
-    fn match_bucket(
+    fn resolve_bucket(
         &self,
-        trie: &FlatTrie,
-        label_ids: &[Option<u32>],
+        trie_hit: Option<&RuleMeta>,
         regexes: &[RegexRule],
         clean: &str,
         ctx: &FilterQueryContext<'_>,
         action: FilterAction,
     ) -> Option<FilterDecision> {
-        if let Some(meta) = trie.match_label_ids(label_ids, clean, ctx, false) {
+        if let Some(meta) = trie_hit {
             return Some(FilterDecision {
                 action,
                 matched_rule: Some(meta.rule_text.clone()),
                 matched_list: self.source_name(meta.source_id),
             });
         }
-        if let Some(rx) = Self::match_regex(regexes, clean, ctx, false) {
+        if !regexes.is_empty()
+            && let Some(rx) = Self::match_regex(regexes, clean, ctx, false)
+        {
             return Some(FilterDecision {
                 action,
                 matched_rule: Some(rx.rule_text.clone()),
@@ -376,14 +355,17 @@ impl RuleSet {
         None
     }
 
-    fn match_rewrite(
+    fn resolve_rewrite(
         &self,
-        label_ids: &[Option<u32>],
+        trie_hit: Option<&RuleMeta>,
         clean: &str,
         ctx: &FilterQueryContext<'_>,
     ) -> Option<FilterDecision> {
-        let trie_hit = self.rewrites.match_label_ids(label_ids, clean, ctx, true);
-        let regex_hit = Self::match_regex(&self.regex_rewrites, clean, ctx, true);
+        let regex_hit = if self.regex_rewrites.is_empty() {
+            None
+        } else {
+            Self::match_regex(&self.regex_rewrites, clean, ctx, true)
+        };
         let trie_exact_qt = trie_hit.is_some_and(|m| {
             ctx.qtype
                 .is_some_and(|qt| m.rewrite.as_ref().is_some_and(|r| r.matches_qtype(qt)))
@@ -411,6 +393,13 @@ impl RuleSet {
     }
 
     fn evaluate_with_context(&self, ctx: &FilterQueryContext<'_>) -> FilterDecision {
+        if self.stats.total_rules == 0 {
+            return FilterDecision {
+                action: FilterAction::Allow,
+                matched_rule: None,
+                matched_list: None,
+            };
+        }
         let clean = ctx.domain.trim_end_matches('.');
         if clean.is_empty() {
             return FilterDecision {
@@ -423,16 +412,18 @@ impl RuleSet {
         let mut stack_ids = [None; 32];
         let mut heap_ids = Vec::new();
         let mut count = 0_usize;
-        for label in clean.rsplit('.').filter(|s| !s.is_empty()) {
-            let id = self.interner.lookup(label);
-            if count < stack_ids.len() {
-                stack_ids[count] = id;
-                count += 1;
-            } else {
-                if heap_ids.is_empty() {
-                    heap_ids.extend_from_slice(&stack_ids);
+        if !self.trie.is_empty() {
+            for label in clean.rsplit('.').filter(|s| !s.is_empty()) {
+                let id = self.interner.lookup(label);
+                if count < stack_ids.len() {
+                    stack_ids[count] = id;
+                    count += 1;
+                } else {
+                    if heap_ids.is_empty() {
+                        heap_ids.extend_from_slice(&stack_ids);
+                    }
+                    heap_ids.push(id);
                 }
-                heap_ids.push(id);
             }
         }
         let label_ids: &[Option<u32>] = if heap_ids.is_empty() {
@@ -441,9 +432,12 @@ impl RuleSet {
             &heap_ids
         };
 
-        if let Some(dec) = self.match_bucket(
-            &self.important_allows,
-            label_ids,
+        let hits = self
+            .trie
+            .match_label_ids_unified(label_ids, clean, ctx);
+
+        if let Some(dec) = self.resolve_bucket(
+            hits[RuleBucket::ImportantAllow as usize],
             &self.regex_important_allows,
             clean,
             ctx,
@@ -451,9 +445,8 @@ impl RuleSet {
         ) {
             return dec;
         }
-        if let Some(dec) = self.match_bucket(
-            &self.important_blocks,
-            label_ids,
+        if let Some(dec) = self.resolve_bucket(
+            hits[RuleBucket::ImportantBlock as usize],
             &self.regex_important_blocks,
             clean,
             ctx,
@@ -461,9 +454,8 @@ impl RuleSet {
         ) {
             return dec;
         }
-        if let Some(dec) = self.match_bucket(
-            &self.allows,
-            label_ids,
+        if let Some(dec) = self.resolve_bucket(
+            hits[RuleBucket::Allow as usize],
             &self.regex_allows,
             clean,
             ctx,
@@ -471,12 +463,11 @@ impl RuleSet {
         ) {
             return dec;
         }
-        if let Some(dec) = self.match_rewrite(label_ids, clean, ctx) {
+        if let Some(dec) = self.resolve_rewrite(hits[RuleBucket::Rewrite as usize], clean, ctx) {
             return dec;
         }
-        if let Some(dec) = self.match_bucket(
-            &self.blocks,
-            label_ids,
+        if let Some(dec) = self.resolve_bucket(
+            hits[RuleBucket::Block as usize],
             &self.regex_blocks,
             clean,
             ctx,
@@ -641,6 +632,11 @@ impl FilterEngine {
 
     pub fn stats(&self) -> FilterStats {
         self.ruleset.load().stats.clone()
+    }
+
+    #[inline]
+    pub fn has_client_conditions(&self) -> bool {
+        self.ruleset.load().has_client_conditions
     }
 
     pub fn raw_rules_text(&self) -> String {

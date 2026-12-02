@@ -246,7 +246,7 @@ pub(crate) fn cache_upstream_response_msg(
     msg: &Message,
 ) -> bool {
     if let Some(ttl) = compute_response_cache_ttl(msg) {
-        cache.insert(key, resp_bytes.to_vec(), ttl);
+        cache.insert_with_msg(key, resp_bytes.to_vec(), msg, ttl);
         true
     } else {
         false

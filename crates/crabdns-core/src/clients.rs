@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
@@ -474,6 +474,7 @@ fn build_resolved_policy(
 
 pub struct ClientNameResolver {
     rdns_cache: Cache<IpAddr, Option<String>, RandomState>,
+    has_cached_entries: Arc<AtomicBool>,
     inflight: Arc<DashMap<IpAddr, (), RandomState>>,
     limiter: Arc<Semaphore>,
 }
@@ -503,6 +504,7 @@ impl ClientNameResolver {
             .build_with_hasher(RandomState::default());
         Self {
             rdns_cache,
+            has_cached_entries: Arc::new(AtomicBool::new(false)),
             inflight: Arc::new(DashMap::with_hasher(RandomState::default())),
             limiter: Arc::new(Semaphore::new(MAX_INFLIGHT_RDNS)),
         }
@@ -512,7 +514,11 @@ impl ClientNameResolver {
         self.inflight.len()
     }
 
+    #[inline]
     pub fn lookup_cached(&self, ip: IpAddr) -> Option<Option<String>> {
+        if !self.has_cached_entries.load(Ordering::Relaxed) {
+            return None;
+        }
         self.rdns_cache.get(&ip)
     }
 
@@ -532,6 +538,7 @@ impl ClientNameResolver {
         vacant.insert(());
 
         let cache = self.rdns_cache.clone();
+        let has_entries = Arc::clone(&self.has_cached_entries);
         let guard = RdnsInflightGuard {
             inflight: Arc::clone(&self.inflight),
             ip,
@@ -541,6 +548,7 @@ impl ClientNameResolver {
             let _guard = guard;
             let resolved = resolve_ptr_name(ip, &upstream).await;
             cache.insert(ip, resolved);
+            has_entries.store(true, Ordering::Relaxed);
         });
     }
 }

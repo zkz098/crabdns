@@ -86,11 +86,15 @@ pub struct DnsPipeline {
     pub(crate) block_local_domains: AtomicBool,
     pub(crate) suppress_local_domain_logs: AtomicBool,
     pub(crate) ddr_config: ArcSwap<DdrConfig>,
+    pub(crate) ddr_enabled: AtomicBool,
     pub(crate) dns_rebinding_protection: AtomicBool,
     pub(crate) block_any_queries: AtomicBool,
     pub(crate) safesearch: ArcSwap<SafeSearchConfig>,
+    pub(crate) safesearch_enabled: AtomicBool,
     pub(crate) blocked_services: ArcSwap<BlockedServicesMatcher>,
+    pub(crate) blocked_services_enabled: AtomicBool,
     pub(crate) dns64: ArcSwap<Dns64Config>,
+    pub(crate) dns64_enabled: AtomicBool,
     pub(crate) svcb_strip_ech: AtomicBool,
     pub(crate) svcb_strip_hints: AtomicBool,
     pub(crate) cf_cdn: Arc<CfCdnManager>,
@@ -169,11 +173,15 @@ impl DnsPipeline {
             block_local_domains: AtomicBool::new(false),
             suppress_local_domain_logs: AtomicBool::new(false),
             ddr_config: ArcSwap::from_pointee(DdrConfig::default()),
+            ddr_enabled: AtomicBool::new(false),
             dns_rebinding_protection: AtomicBool::new(false),
             block_any_queries: AtomicBool::new(false),
             safesearch: ArcSwap::from_pointee(SafeSearchConfig::default()),
+            safesearch_enabled: AtomicBool::new(false),
             blocked_services: ArcSwap::from_pointee(BlockedServicesMatcher::default()),
+            blocked_services_enabled: AtomicBool::new(false),
             dns64: ArcSwap::from_pointee(Dns64Config::default()),
+            dns64_enabled: AtomicBool::new(false),
             svcb_strip_ech: AtomicBool::new(false),
             svcb_strip_hints: AtomicBool::new(false),
             cf_cdn: Arc::new(CfCdnManager::new()),
@@ -584,6 +592,7 @@ impl DnsPipeline {
     }
 
     pub fn reload_ddr(&self, cfg: DdrConfig) {
+        self.ddr_enabled.store(cfg.enabled, Ordering::Relaxed);
         self.ddr_config.store(Arc::new(cfg));
     }
 
@@ -606,11 +615,15 @@ impl DnsPipeline {
     }
 
     pub fn set_safesearch(&self, config: SafeSearchConfig) {
+        self.safesearch_enabled
+            .store(config.enabled, Ordering::Relaxed);
         self.safesearch.store(Arc::new(config));
     }
 
     pub fn reload_dns64(&self, enabled: bool, prefixes: &[String]) -> Result<()> {
         let compiled = Dns64Config::compile(enabled, prefixes)?;
+        self.dns64_enabled
+            .store(compiled.enabled, Ordering::Relaxed);
         self.dns64.store(Arc::new(compiled));
         Ok(())
     }
