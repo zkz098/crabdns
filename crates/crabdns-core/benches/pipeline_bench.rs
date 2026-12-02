@@ -103,6 +103,53 @@ fn bench_pipeline_handle_packet(c: &mut Criterion) {
     group.finish();
 }
 
+fn setup_fast_pipeline_with_log(
+    filter: Arc<FilterEngine>,
+    cache: Arc<DnsCache>,
+    upstream: Arc<UpstreamPool>,
+) -> (
+    Arc<DnsPipeline>,
+    tokio::sync::mpsc::Receiver<crabdns_core::QueryEvent>,
+) {
+    let (log_tx, log_rx) = tokio::sync::mpsc::channel(4096);
+    let pipeline = Arc::new(DnsPipeline::new(filter, cache, upstream, Some(log_tx)));
+    let _ = pipeline.reload_clients(
+        &[ClientProfile {
+            id: "alice".to_string(),
+            name: "Alice".to_string(),
+            identifiers: vec!["127.0.0.1".to_string()],
+            group_id: None,
+            blocking_enabled: Some(true),
+            use_global_rules: Some(true),
+            custom_rules: String::new(),
+            upstreams: Vec::new(),
+            block_mode: None,
+            safesearch_enabled: None,
+            blocked_services: None,
+            upstream_policy: UpstreamPolicy {
+                dns_rebinding_protection: Some(true),
+                ..Default::default()
+            },
+            tags: Vec::new(),
+        }],
+        &[],
+        500,
+        UpstreamStrategy::Failover,
+        &[],
+    );
+    let _ = pipeline.reload_split_dns(
+        &[SplitDnsRule {
+            domain: "corp.internal".to_string(),
+            upstreams: vec!["127.0.0.1:59998".to_string()],
+            fallback_to_default: false,
+            ..Default::default()
+        }],
+        500,
+        UpstreamStrategy::Failover,
+    );
+    (pipeline, log_rx)
+}
+
 fn bench_pipeline_udp_fast(c: &mut Criterion) {
     let rules = vec!["||ads.blocked.example.com^".to_string()];
     let filter = Arc::new(FilterEngine::new(&rules));
@@ -140,48 +187,7 @@ fn bench_pipeline_udp_fast(c: &mut Criterion) {
         Arc::clone(&upstream),
         None,
     ));
-
-    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(4096);
-    let pipeline_with_log = Arc::new(DnsPipeline::new(
-        Arc::clone(&filter),
-        Arc::clone(&cache),
-        Arc::clone(&upstream),
-        Some(log_tx),
-    ));
-    let _ = pipeline_with_log.reload_clients(
-        &[ClientProfile {
-            id: "alice".to_string(),
-            name: "Alice".to_string(),
-            identifiers: vec!["127.0.0.1".to_string()],
-            group_id: None,
-            blocking_enabled: Some(true),
-            use_global_rules: Some(true),
-            custom_rules: String::new(),
-            upstreams: Vec::new(),
-            block_mode: None,
-            safesearch_enabled: None,
-            blocked_services: None,
-            upstream_policy: UpstreamPolicy {
-                dns_rebinding_protection: Some(true),
-                ..Default::default()
-            },
-            tags: Vec::new(),
-        }],
-        &[],
-        500,
-        UpstreamStrategy::Failover,
-        &[],
-    );
-    let _ = pipeline_with_log.reload_split_dns(
-        &[SplitDnsRule {
-            domain: "corp.internal".to_string(),
-            upstreams: vec!["127.0.0.1:59998".to_string()],
-            fallback_to_default: false,
-            ..Default::default()
-        }],
-        500,
-        UpstreamStrategy::Failover,
-    );
+    let (pipeline_with_log, mut log_rx) = setup_fast_pipeline_with_log(filter, cache, upstream);
 
     let client = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53000);
     let blocked_pkt = build_query("sub.ads.blocked.example.com.", RecordType::A);

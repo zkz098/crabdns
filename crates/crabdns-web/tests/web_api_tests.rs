@@ -2158,6 +2158,7 @@ async fn test_ws_http2_extended_connect_with_auth_and_origin() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn test_retention_config_and_manual_cleanup_api() {
     let dir = tempfile::tempdir().expect("tempdir");
     let storage = Arc::new(StorageEngine::open(dir.path()).expect("storage"));
