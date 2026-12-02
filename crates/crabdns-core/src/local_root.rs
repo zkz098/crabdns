@@ -443,7 +443,9 @@ pub async fn fetch_and_store_root_zone_with_bootstrap(
     } else {
         bootstrap_dns
     };
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("CrabDNS/", env!("CARGO_PKG_VERSION")));
     if let Ok(resolver) =
         crate::upstream::BootstrapResolver::new(specs, std::time::Duration::from_secs(5))
         && !resolver.is_empty()
