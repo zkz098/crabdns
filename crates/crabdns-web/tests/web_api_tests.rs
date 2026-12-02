@@ -2037,3 +2037,122 @@ async fn test_security_headers_csrf_and_commit_confirm() {
     let confirmed: serde_json::Value = serde_json::from_slice(&confirmed_bytes).expect("json");
     assert_eq!(confirmed["confirmed"], true);
 }
+
+async fn h2_ws_connect(
+    send_request: &mut hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    addr: std::net::SocketAddr,
+    path: &str,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+    use hyper_util::rt::TokioIo;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    let req = axum::http::Request::builder()
+        .method(axum::http::Method::CONNECT)
+        .extension(hyper::ext::Protocol::from_static("websocket"))
+        .uri(format!("https://{addr}{path}"))
+        .header("sec-websocket-version", "13")
+        .header("origin", format!("https://{addr}"))
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", format!("crabdns_session={token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let mut resp = send_request.send_request(req).await.expect("send h2 ws");
+    assert_eq!(resp.status(), StatusCode::OK, "path {path}");
+    let upgraded = hyper::upgrade::on(&mut resp).await.expect("upgrade h2 ws");
+    tokio_tungstenite::WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None)
+        .await
+}
+
+#[tokio::test]
+async fn test_ws_http2_extended_connect_with_auth_and_origin() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+
+    let password_hash = auth::hash_password("s3cret-pass").expect("hash");
+    let auth_cfg = Config {
+        runtime: crabdns_core::RuntimeConfig {
+            web_auth_enabled: true,
+            web_username: "admin".to_string(),
+            web_password_hash: password_hash,
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    let (addr, _live_tx, _pipeline, _dir) = spawn_ws_test_server(auth_cfg, None).await;
+
+    let client = reqwest::Client::new();
+    let login_res = client
+        .post(format!("http://{addr}/api/auth/login"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&serde_json::json!({
+                "username": "admin",
+                "password": "s3cret-pass",
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login_res.status(), StatusCode::OK);
+    let login_json: serde_json::Value =
+        serde_json::from_slice(&login_res.bytes().await.expect("login body")).expect("login json");
+    let token = login_json["token"].as_str().expect("token");
+
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("tcp connect");
+    let (mut send_request, mut conn) =
+        hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(stream))
+            .await
+            .expect("h2 handshake");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        std::future::poll_fn(|cx| {
+            if conn.is_extended_connect_protocol_enabled() {
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match std::pin::Pin::new(&mut conn).poll(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+                std::task::Poll::Pending => {
+                    if conn.is_extended_connect_protocol_enabled() {
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+        })
+        .await
+    })
+    .await
+    .expect("timed out waiting for SETTINGS_ENABLE_CONNECT_PROTOCOL")
+    .expect("h2 connection failed before SETTINGS");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Test /api/ws over HTTP/2 Extended CONNECT (without Host header, using :authority).
+    let mut ws = h2_ws_connect(&mut send_request, addr, "/api/ws", token).await;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        r#"{"type":"subscribe","stats":true,"logs":false}"#.into(),
+    ))
+    .await
+    .expect("send subscribe");
+    let first_msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws msg timeout")
+        .expect("ws stream")
+        .expect("ws frame");
+    assert!(
+        first_msg.is_text(),
+        "expected text frame, got {first_msg:?}"
+    );
+    let _ = ws.close(None).await;
+
+    // Test /api/logs/ws over HTTP/2 Extended CONNECT as well.
+    let mut logs_ws = h2_ws_connect(&mut send_request, addr, "/api/logs/ws", token).await;
+    let _ = logs_ws.close(None).await;
+}

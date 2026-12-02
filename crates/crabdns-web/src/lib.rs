@@ -196,8 +196,11 @@ pub fn build_router_with_managers_and_shutdown(
         .route("/api/stats", get(get_stats))
         .route("/api/stats/reset", post(reset_stats))
         .route("/api/logs", get(get_logs).delete(clear_logs))
-        .route("/api/logs/ws", get(controls::ws_logs))
-        .route("/api/ws", get(ws::ws_events))
+        .route(
+            "/api/logs/ws",
+            get(controls::ws_logs).connect(controls::ws_logs),
+        )
+        .route("/api/ws", get(ws::ws_events).connect(ws::ws_events))
         .route(
             "/api/backup",
             get(backup_api::export_backup)
