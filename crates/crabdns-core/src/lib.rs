@@ -24,6 +24,7 @@ pub mod llmnr;
 pub mod local_root;
 pub mod mdns;
 pub mod neighbor;
+mod nsec3_cache;
 pub mod nsec_cache;
 pub mod pipeline;
 mod pipeline_cache;

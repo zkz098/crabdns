@@ -67,6 +67,6 @@ local_root_zone?: boolean,
  */
 aggressive_nsec?: boolean, 
 /**
- * Custom URL for fetching the RFC 8806 root zone file (defaults to InterNIC `root.zone`).
+ * Custom URL for fetching the RFC 8806 root zone file (defaults to `InterNIC` `root.zone`).
  */
 root_zone_url?: string, };

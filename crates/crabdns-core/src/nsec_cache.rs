@@ -10,6 +10,7 @@ use hickory_proto::rr::{Name, RData, Record, RecordType};
 use moka::sync::Cache;
 
 use crate::edns::has_dnssec_ok;
+use crate::nsec3_cache::Nsec3Store;
 
 const NSEC_CACHE_CAPACITY: u64 = 4_096;
 const MAX_NSEC_TTL_SECS: u32 = 3_600;
@@ -46,6 +47,7 @@ struct NsecCacheCounters {
 pub struct AggressiveNsecCache {
     by_owner: Cache<String, CachedNsecEntry, RandomState>,
     by_zone: Cache<String, Arc<BTreeMap<Name, CachedNsecEntry>>, RandomState>,
+    nsec3: Nsec3Store,
     counters: NsecCacheCounters,
 }
 
@@ -70,14 +72,16 @@ impl AggressiveNsecCache {
         Self {
             by_owner,
             by_zone,
+            nsec3: Nsec3Store::new(cap / 4),
             counters: NsecCacheCounters::default(),
         }
     }
 
-    /// Clears all cached `NSEC` entries.
+    /// Clears all cached `NSEC` and `NSEC3` entries.
     pub fn clear(&self) {
         self.by_owner.invalidate_all();
         self.by_zone.invalidate_all();
+        self.nsec3.clear();
     }
 
     /// Returns a snapshot of runtime counters.
@@ -95,6 +99,12 @@ impl AggressiveNsecCache {
             return;
         }
         let now = Instant::now();
+        let nsec3_count = self.nsec3.ingest(msg, now);
+        if nsec3_count > 0 {
+            self.counters
+                .ingested
+                .fetch_add(nsec3_count, Ordering::Relaxed);
+        }
 
         for rec in &msg.authorities {
             let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rec.data else {
@@ -201,8 +211,53 @@ impl AggressiveNsecCache {
             zone = zone.base_name();
         }
 
+        // 3. NSEC3 NODATA / NXDOMAIN synthesis (RFC 8198 §5)
+        if let Some((is_nxdomain, records)) = self.nsec3.try_match(&qname, qtype, now) {
+            let rcode = if is_nxdomain {
+                ResponseCode::NXDomain
+            } else {
+                ResponseCode::NoError
+            };
+            let wire = build_nsec3_response(request, rcode, &records, want_do, now)?;
+            if is_nxdomain {
+                self.counters.nxdomain_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.counters.nodata_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Some(wire);
+        }
+
         None
     }
+}
+
+fn build_nsec3_response(
+    request: &Message,
+    rcode: ResponseCode,
+    records: &[(Record, Record, Instant)],
+    want_do: bool,
+    now: Instant,
+) -> Option<Vec<u8>> {
+    let mut resp = Message::new(request.id, MessageType::Response, OpCode::Query);
+    resp.metadata.recursion_desired = request.recursion_desired;
+    resp.metadata.recursion_available = true;
+    resp.metadata.authentic_data = true;
+    resp.metadata.response_code = rcode;
+    resp.queries.clone_from(&request.queries);
+
+    if want_do {
+        for (nsec3_rec, sig_rec, exp) in records {
+            let ttl = remaining_ttl(*exp, now);
+            let mut n = nsec3_rec.clone();
+            n.ttl = ttl;
+            resp.add_authority(n);
+            let mut s = sig_rec.clone();
+            s.ttl = ttl;
+            resp.add_authority(s);
+        }
+    }
+
+    resp.to_vec().ok()
 }
 
 fn find_nsec_rrsig<'a>(authorities: &'a [Record], owner: &Name) -> Option<&'a Record> {
@@ -394,5 +449,181 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.nodata_hits, 1);
         assert_eq!(stats.nxdomain_hits, 1);
+    }
+
+    #[test]
+    fn test_aggressive_nsec3_nodata_nxdomain_and_opt_out() {
+        use hickory_proto::dnssec::Nsec3HashAlgorithm;
+        use hickory_proto::dnssec::rdata::NSEC3;
+
+        let cache = AggressiveNsecCache::default();
+        let zone = Name::from_str("example.org.").unwrap();
+        let host_a = Name::from_str("a.example.org.").unwrap();
+        let missing = Name::from_str("nonexistent.example.org.").unwrap();
+        let wildcard = Name::from_str("*.example.org.").unwrap();
+
+        let alg = Nsec3HashAlgorithm::SHA1;
+        let salt: Vec<u8> = vec![0xab, 0xcd];
+        let iter = 1_u16;
+
+        let h_zone = alg.hash(&salt, &zone, iter).unwrap();
+        let h_host = alg.hash(&salt, &host_a, iter).unwrap();
+        let h_missing = alg.hash(&salt, &missing, iter).unwrap();
+        let h_wc = alg.hash(&salt, &wildcard, iter).unwrap();
+
+        let b32_zone = crate::nsec3_cache::encode_base32hex_lower(h_zone.as_ref());
+        let b32_host = crate::nsec3_cache::encode_base32hex_lower(h_host.as_ref());
+        let b32_missing = crate::nsec3_cache::encode_base32hex_lower(h_missing.as_ref());
+        let b32_wc = crate::nsec3_cache::encode_base32hex_lower(h_wc.as_ref());
+
+        // Sort hashes to build a valid closed NSEC3 ring covering zone, host_a, missing, and wildcard
+        let mut ring = [
+            (
+                b32_zone.clone(),
+                h_zone.as_ref().to_vec(),
+                vec![RecordType::SOA, RecordType::NS],
+            ),
+            (
+                b32_host.clone(),
+                h_host.as_ref().to_vec(),
+                vec![RecordType::A],
+            ),
+        ];
+        ring.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.authentic_data = true;
+        for i in 0..ring.len() {
+            let next_idx = (i + 1) % ring.len();
+            let owner = Name::from_ascii(format!("{}.example.org.", ring[i].0)).unwrap();
+            let nsec3 = NSEC3::new(
+                alg,
+                false, // opt_out = false
+                iter,
+                salt.clone(),
+                ring[next_idx].1.clone(),
+                ring[i].2.clone(),
+            );
+            msg.add_authority(Record::from_rdata(
+                owner.clone(),
+                300,
+                RData::DNSSEC(DNSSECRData::NSEC3(nsec3)),
+            ));
+            let sig = RRSIG::from_sig(
+                SigInput {
+                    type_covered: RecordType::NSEC3,
+                    algorithm: Algorithm::ECDSAP256SHA256,
+                    num_labels: owner.num_labels(),
+                    original_ttl: 300,
+                    sig_expiration: SerialNumber::new(1_900_000_000),
+                    sig_inception: SerialNumber::new(1_700_000_000),
+                    key_tag: 12345,
+                    signer_name: zone.clone(),
+                },
+                vec![1, 2, 3, 4],
+            );
+            msg.add_authority(Record::from_rdata(
+                owner,
+                300,
+                RData::DNSSEC(DNSSECRData::RRSIG(sig)),
+            ));
+        }
+
+        cache.ingest_validated_message(&msg);
+        assert_eq!(cache.stats().ingested, 2);
+
+        // 1. NSEC3 NODATA for a.example.org AAAA
+        let mut nodata_req = Message::new(20, MessageType::Query, OpCode::Query);
+        nodata_req.add_query(Query::query(host_a, RecordType::AAAA));
+        let nodata_resp = Message::from_vec(&cache.try_synthesize(&nodata_req).unwrap()).unwrap();
+        assert_eq!(nodata_resp.response_code, ResponseCode::NoError);
+        assert_eq!(nodata_resp.answers.len(), 0);
+
+        // 2. NSEC3 NXDOMAIN for nonexistent.example.org (both missing and wildcard are covered by the 2-node ring)
+        assert_ne!(b32_missing, b32_zone);
+        assert_ne!(b32_missing, b32_host);
+        assert_ne!(b32_wc, b32_zone);
+        assert_ne!(b32_wc, b32_host);
+        let mut nx_req = Message::new(21, MessageType::Query, OpCode::Query);
+        nx_req.add_query(Query::query(missing, RecordType::A));
+        let nx_resp = Message::from_vec(&cache.try_synthesize(&nx_req).unwrap()).unwrap();
+        assert_eq!(nx_resp.response_code, ResponseCode::NXDomain);
+        assert!(nx_resp.metadata.authentic_data);
+    }
+
+    #[test]
+    fn test_aggressive_nsec3_rejects_high_iterations_and_opt_out_nxdomain() {
+        use hickory_proto::dnssec::Nsec3HashAlgorithm;
+        use hickory_proto::dnssec::rdata::NSEC3;
+
+        let cache = AggressiveNsecCache::default();
+        let zone = Name::from_str("optout.org.").unwrap();
+        let alg = Nsec3HashAlgorithm::SHA1;
+        let h_zone = alg.hash(&[], &zone, 1).unwrap();
+        let b32_zone = crate::nsec3_cache::encode_base32hex_lower(h_zone.as_ref());
+        let owner = Name::from_ascii(format!("{b32_zone}.optout.org.")).unwrap();
+
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.metadata.authentic_data = true;
+        // Opt-Out NSEC3 covering the entire zone
+        let nsec3_optout = NSEC3::new(
+            alg,
+            true,
+            1,
+            vec![],
+            h_zone.as_ref().to_vec(),
+            [RecordType::SOA, RecordType::NS],
+        );
+        msg.add_authority(Record::from_rdata(
+            owner.clone(),
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC3(nsec3_optout)),
+        ));
+        let sig = RRSIG::from_sig(
+            SigInput {
+                type_covered: RecordType::NSEC3,
+                algorithm: Algorithm::ECDSAP256SHA256,
+                num_labels: owner.num_labels(),
+                original_ttl: 300,
+                sig_expiration: SerialNumber::new(1_900_000_000),
+                sig_inception: SerialNumber::new(1_700_000_000),
+                key_tag: 1,
+                signer_name: zone.clone(),
+            },
+            vec![1],
+        );
+        msg.add_authority(Record::from_rdata(
+            owner,
+            300,
+            RData::DNSSEC(DNSSECRData::RRSIG(sig)),
+        ));
+
+        // High-iteration (>100) NSEC3 must be ignored
+        let high_iter_owner =
+            Name::from_ascii("00000000000000000000000000000000.optout.org.").unwrap();
+        let high_iter_nsec3 = NSEC3::new(
+            alg,
+            false,
+            150,
+            vec![],
+            h_zone.as_ref().to_vec(),
+            [RecordType::A],
+        );
+        msg.add_authority(Record::from_rdata(
+            high_iter_owner,
+            300,
+            RData::DNSSEC(DNSSECRData::NSEC3(high_iter_nsec3)),
+        ));
+
+        cache.ingest_validated_message(&msg);
+        assert_eq!(cache.stats().ingested, 1);
+
+        // Opt-Out NSEC3 MUST NOT synthesize NXDOMAIN
+        let mut nx_req = Message::new(2, MessageType::Query, OpCode::Query);
+        nx_req.add_query(Query::query(
+            Name::from_str("unsigned-delegation.optout.org.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(cache.try_synthesize(&nx_req).is_none());
     }
 }
