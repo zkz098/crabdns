@@ -232,6 +232,29 @@ impl ClientStatsTracker {
         self.by_profile.clear();
         self.by_profile.shrink_to_fit();
     }
+
+    /// Removes client activity entries whose `last_seen` timestamp is strictly older than `cutoff`.
+    pub fn prune_inactive(&self, cutoff: DateTime<Utc>) -> usize {
+        let mut removed = prune_map_before(&self.by_ip, cutoff);
+        removed = removed.saturating_add(prune_map_before(&self.by_profile, cutoff));
+        removed
+    }
+}
+
+fn prune_map_before(
+    map: &DashMap<String, ClientEntry, RandomState>,
+    cutoff: DateTime<Utc>,
+) -> usize {
+    let mut removed = 0_usize;
+    map.retain(|_, entry| {
+        if entry.last_seen < cutoff {
+            removed = removed.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    });
+    removed
 }
 
 fn record_into_map(
@@ -265,5 +288,55 @@ fn record_into_map(
                 e.record(event);
                 e
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use crabdns_core::{QueryOutcome, QueryProtocol};
+
+    fn make_event(ip: &str, profile_id: Option<&str>, ts: DateTime<Utc>) -> QueryEvent {
+        QueryEvent {
+            timestamp: ts,
+            client_ip: ip.to_string(),
+            client_name: None,
+            client_id: None,
+            profile_id: profile_id.map(str::to_string),
+            protocol: QueryProtocol::Udp,
+            domain: "example.com".to_string(),
+            qtype: "A".to_string(),
+            outcome: QueryOutcome::Forwarded,
+            matched_rule: None,
+            matched_list: None,
+            upstream: Some("udp://1.1.1.1:53".to_string()),
+            elapsed_us: 100,
+            rcode: "NOERROR".to_string(),
+            answers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_prune_inactive_clients() {
+        let tracker = ClientStatsTracker::new();
+        let now = Utc::now();
+        let old_ts = now - Duration::days(40);
+        let fresh_ts = now - Duration::days(2);
+
+        tracker.record(&make_event("192.168.1.10", Some("prof-old"), old_ts));
+        tracker.record(&make_event("192.168.1.20", Some("prof-fresh"), fresh_ts));
+
+        let cutoff = now - Duration::days(30);
+        let removed = tracker.prune_inactive(cutoff);
+        assert_eq!(removed, 2);
+
+        let ips = tracker.list_ip_stats();
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].0, "192.168.1.20");
+
+        let profiles = tracker.profile_stats_map();
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles.contains_key("prof-fresh"));
     }
 }

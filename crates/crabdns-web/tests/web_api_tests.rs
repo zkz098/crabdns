@@ -2156,3 +2156,120 @@ async fn test_ws_http2_extended_connect_with_auth_and_origin() {
     let mut logs_ws = h2_ws_connect(&mut send_request, addr, "/api/logs/ws", token).await;
     let _ = logs_ws.close(None).await;
 }
+
+#[tokio::test]
+async fn test_retention_config_and_manual_cleanup_api() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage = Arc::new(StorageEngine::open(dir.path()).expect("storage"));
+    let config = Arc::new(ArcSwap::from_pointee(Config::default()));
+    let filter = Arc::new(FilterEngine::new(&[]));
+    let cache = Arc::new(DnsCache::new(64, false));
+    let upstream = Arc::new(UpstreamPool::new(&["udp://1.1.1.1:53".to_string()], 1000).unwrap());
+    let pipeline = Arc::new(DnsPipeline::new(filter, cache, upstream, None));
+    let (live_tx, _) = broadcast::channel(16);
+    let app = build_router(AppState {
+        config: Arc::clone(&config),
+        pipeline,
+        storage: Arc::clone(&storage),
+        live_tx,
+        tls_reloader: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Update retention settings
+    let resp = client
+        .put(format!("{base}/api/config"))
+        .header("content-type", "application/json")
+        .body(
+            serde_json::to_vec(&serde_json::json!({
+                "upstreams": ["udp://1.1.1.1:53"],
+                "cache_size": 1000,
+                "optimistic_cache": true,
+                "upstream_timeout_ms": 3000,
+                "log_retention_hours": 24,
+                "client_inactive_retention_days": 7,
+                "config_backup_retention_days": 14,
+                "config_backup_max_count": 2
+            }))
+            .expect("json"),
+        )
+        .send()
+        .await
+        .expect("put config");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cfg_bytes = resp.bytes().await.expect("bytes");
+    let cfg: serde_json::Value = serde_json::from_slice(&cfg_bytes).expect("json");
+    assert_eq!(cfg["client_inactive_retention_days"], 7);
+    assert_eq!(cfg["config_backup_retention_days"], 14);
+    assert_eq!(cfg["config_backup_max_count"], 2);
+
+    // Record 4 snapshots; config_backup_max_count = 2 should keep at most 2
+    for i in 0..4 {
+        storage
+            .record_config_snapshot(&config.load(), &format!("test_{i}"))
+            .expect("record snapshot");
+    }
+    assert_eq!(storage.list_config_history().expect("list").len(), 2);
+
+    // Record an old client query and a fresh client query
+    let now = chrono::Utc::now();
+    storage.record_in_memory_only(&[
+        crabdns_core::QueryEvent {
+            timestamp: now - chrono::Duration::days(10),
+            client_ip: "10.0.0.50".to_string(),
+            client_name: None,
+            client_id: None,
+            profile_id: None,
+            protocol: crabdns_core::QueryProtocol::Udp,
+            domain: "old.example.com".to_string(),
+            qtype: "A".to_string(),
+            outcome: crabdns_core::QueryOutcome::Forwarded,
+            matched_rule: None,
+            matched_list: None,
+            upstream: Some("udp://1.1.1.1:53".to_string()),
+            elapsed_us: 50,
+            rcode: "NOERROR".to_string(),
+            answers: Vec::new(),
+        },
+        crabdns_core::QueryEvent {
+            timestamp: now - chrono::Duration::days(1),
+            client_ip: "10.0.0.51".to_string(),
+            client_name: None,
+            client_id: None,
+            profile_id: None,
+            protocol: crabdns_core::QueryProtocol::Udp,
+            domain: "fresh.example.com".to_string(),
+            qtype: "A".to_string(),
+            outcome: crabdns_core::QueryOutcome::Forwarded,
+            matched_rule: None,
+            matched_list: None,
+            upstream: Some("udp://1.1.1.1:53".to_string()),
+            elapsed_us: 50,
+            rcode: "NOERROR".to_string(),
+            answers: Vec::new(),
+        },
+    ]);
+
+    // Trigger manual cleanup
+    let cleanup_resp = client
+        .post(format!("{base}/api/maintenance/cleanup"))
+        .send()
+        .await
+        .expect("post cleanup");
+    assert_eq!(cleanup_resp.status(), StatusCode::OK);
+    let cleanup_bytes = cleanup_resp.bytes().await.expect("cleanup bytes");
+    let cleanup_json: serde_json::Value =
+        serde_json::from_slice(&cleanup_bytes).expect("cleanup json");
+    assert_eq!(cleanup_json["removed_clients"], 1);
+    assert_eq!(cleanup_json["removed_backups"], 0);
+
+    let activity = storage.client_activity_list();
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].0, "10.0.0.51");
+}

@@ -220,6 +220,12 @@ export default function App() {
   const [cfCdnStatus, setCfCdnStatus] = createSignal<CfCdnStatus | null>(null);
   const [storageProfile, setStorageProfile] = createSignal<StorageProfile>("auto");
   const [diskMinFreeMb, setDiskMinFreeMb] = createSignal(128);
+  const [clientInactiveRetentionDays, setClientInactiveRetentionDays] = createSignal(30);
+  const [configBackupRetentionDays, setConfigBackupRetentionDays] = createSignal(30);
+  const [configBackupMaxCount, setConfigBackupMaxCount] = createSignal(20);
+  const [cleanupBusy, setCleanupBusy] = createSignal(false);
+  const [cleanupMessage, setCleanupMessage] = createSignal("");
+  const [cleanupIsError, setCleanupIsError] = createSignal(false);
   const [tlsStatus, setTlsStatus] = createSignal<TlsStatusResponse | null>(null);
   const [reloadingTls, setReloadingTls] = createSignal(false);
   const [tlsMessage, setTlsMessage] = createSignal("");
@@ -459,6 +465,33 @@ export default function App() {
       setBackupMessage(t("rulesNetworkError"));
     } finally {
       setRollbackBusy(false);
+    }
+  }
+
+  async function runRetentionCleanup() {
+    setCleanupBusy(true);
+    setCleanupIsError(false);
+    setCleanupMessage("");
+    try {
+      const res = await apiFetch("/api/maintenance/cleanup", {
+        method: "POST",
+      });
+      if (res.ok) {
+        const result: { removed_clients: number; removed_backups: number } = await res.json();
+        await fetchConfigHistory();
+        setCleanupMessage(
+          `${t("retentionCleanupDoneMsg")}: -${result.removed_clients} / -${result.removed_backups}`,
+        );
+      } else {
+        const errBody = await res.json().catch(() => null);
+        setCleanupIsError(true);
+        setCleanupMessage(errBody?.error ?? t("rulesFailed"));
+      }
+    } catch {
+      setCleanupIsError(true);
+      setCleanupMessage(t("rulesNetworkError"));
+    } finally {
+      setCleanupBusy(false);
     }
   }
 
@@ -990,6 +1023,9 @@ export default function App() {
     }
     setStorageProfile(data.storage_profile ?? "auto");
     setDiskMinFreeMb(data.disk_min_free_mb ?? 128);
+    setClientInactiveRetentionDays(data.client_inactive_retention_days ?? 30);
+    setConfigBackupRetentionDays(data.config_backup_retention_days ?? 30);
+    setConfigBackupMaxCount(data.config_backup_max_count ?? 20);
   }
 
   const clientNameMap = createMemo<Record<string, string>>(() => {
@@ -1624,6 +1660,9 @@ export default function App() {
       rrl_window_secs: numOrFallback(rrlWindowSecs(), 15),
       storage_profile: storageProfile(),
       disk_min_free_mb: numOrFallback(diskMinFreeMb(), 0),
+      client_inactive_retention_days: numOrFallback(clientInactiveRetentionDays(), 0),
+      config_backup_retention_days: numOrFallback(configBackupRetentionDays(), 0),
+      config_backup_max_count: numOrFallback(configBackupMaxCount(), 0),
       confirm_timeout_secs: null,
       acme_enabled: acmeEnabled(),
       acme_domains: acmeDomainsText()
@@ -2115,6 +2154,16 @@ export default function App() {
                   onStorageProfileChange={setStorageProfile}
                   diskMinFreeMb={diskMinFreeMb()}
                   onDiskMinFreeMbChange={setDiskMinFreeMb}
+                  clientInactiveRetentionDays={clientInactiveRetentionDays()}
+                  onClientInactiveRetentionDaysChange={setClientInactiveRetentionDays}
+                  configBackupRetentionDays={configBackupRetentionDays()}
+                  onConfigBackupRetentionDaysChange={setConfigBackupRetentionDays}
+                  configBackupMaxCount={configBackupMaxCount()}
+                  onConfigBackupMaxCountChange={setConfigBackupMaxCount}
+                  cleanupBusy={cleanupBusy()}
+                  cleanupMessage={cleanupMessage()}
+                  cleanupIsError={cleanupIsError()}
+                  onRunCleanup={runRetentionCleanup}
                   tlsCertPath={tlsCertPath()}
                   onTlsCertPathChange={setTlsCertPath}
                   tlsKeyPath={tlsKeyPath()}

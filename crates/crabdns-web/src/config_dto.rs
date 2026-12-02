@@ -111,6 +111,12 @@ pub struct ConfigResponse {
     pub dnssec_strict_clock: bool,
     pub dnssec_auto_rollover: bool,
     pub recursive: RecursiveConfig,
+    #[ts(type = "number")]
+    pub client_inactive_retention_days: u64,
+    #[ts(type = "number")]
+    pub config_backup_retention_days: u64,
+    #[ts(type = "number")]
+    pub config_backup_max_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -289,6 +295,15 @@ pub struct ConfigUpdatePayload {
     pub dnssec_auto_rollover: Option<bool>,
     #[serde(default)]
     pub recursive: Option<RecursiveConfig>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub client_inactive_retention_days: Option<u64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub config_backup_retention_days: Option<u64>,
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub config_backup_max_count: Option<u64>,
     #[serde(default)]
     #[ts(type = "number | null")]
     pub confirm_timeout_secs: Option<u64>,

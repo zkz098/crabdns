@@ -93,6 +93,85 @@ export function SystemSettingsSection(props: SettingsViewProps) {
         </div>
       </SettingsCard>
 
+      {/* Auto Cleanup & Retention */}
+      <SettingsCard
+        icon="i-ri-delete-bin-line"
+        title={t("retentionCleanupTitle")}
+        description={t("retentionCleanupDesc")}
+        action={
+          <Show when={props.onRunCleanup}>
+            <button
+              type="button"
+              disabled={props.cleanupBusy}
+              onClick={() => props.onRunCleanup?.()}
+              class="h-8 px-3 rounded-lg text-xs font-medium bg-white dark:bg-[#111111] hover:bg-[#f4f4f5] dark:hover:bg-[#171717] text-[#171717] dark:text-[#ededed] border border-[#eaeaea] dark:border-[#262626] flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 shrink-0"
+            >
+              <span class="i-ri-delete-bin-line text-sm" />
+              <span>{t("retentionCleanupNowBtn")}</span>
+            </button>
+          </Show>
+        }
+      >
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label class="block text-xs font-medium text-[#171717] dark:text-[#ededed] mb-1.5">
+              {t("retentionClientInactiveDaysLabel")}
+            </label>
+            <input
+              type="number"
+              min={0}
+              value={props.clientInactiveRetentionDays}
+              onInput={(e) =>
+                props.onClientInactiveRetentionDaysChange(Number(e.currentTarget.value))
+              }
+              class={NUMBER_INPUT_CLASS}
+            />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[#171717] dark:text-[#ededed] mb-1.5">
+              {t("retentionBackupDaysLabel")}
+            </label>
+            <input
+              type="number"
+              min={0}
+              value={props.configBackupRetentionDays}
+              onInput={(e) =>
+                props.onConfigBackupRetentionDaysChange(Number(e.currentTarget.value))
+              }
+              class={NUMBER_INPUT_CLASS}
+            />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-[#171717] dark:text-[#ededed] mb-1.5">
+              {t("retentionBackupMaxCountLabel")}
+            </label>
+            <input
+              type="number"
+              min={0}
+              value={props.configBackupMaxCount}
+              onInput={(e) => props.onConfigBackupMaxCountChange(Number(e.currentTarget.value))}
+              class={NUMBER_INPUT_CLASS}
+            />
+          </div>
+        </div>
+        <Show when={props.cleanupMessage}>
+          <div
+            class={`rounded-lg border px-3 py-2 text-xs font-medium flex items-start gap-2 break-all ${
+              props.cleanupIsError
+                ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20"
+                : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/20"
+            }`}
+          >
+            <span
+              class={`${
+                props.cleanupIsError ? "i-ri-error-warning-line" : "i-ri-check-line"
+              } text-sm shrink-0 mt-0.5`}
+            />
+            <span class="min-w-0">{props.cleanupMessage}</span>
+          </div>
+        </Show>
+      </SettingsCard>
+
       {/* System Backup & Restore */}
       <Show when={props.onExportBackup || props.onImportBackup}>
         <SettingsCard

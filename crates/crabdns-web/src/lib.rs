@@ -223,6 +223,10 @@ pub fn build_router_with_managers_and_shutdown(
             "/api/config/pending-confirm",
             get(config_history_api::get_pending_confirm),
         )
+        .route(
+            "/api/maintenance/cleanup",
+            post(config_history_api::run_retention_cleanup),
+        )
         .route("/api/rules", get(get_rules).put(update_rules))
         .route("/api/rules/quick", post(controls::quick_rule))
         .route("/api/rules/test", post(controls::test_rule))

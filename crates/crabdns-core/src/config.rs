@@ -226,6 +226,12 @@ pub struct RuntimeConfig {
     pub dnssec_auto_rollover: bool,
     #[serde(default)]
     pub recursive: RecursiveConfig,
+    #[serde(default = "default_client_inactive_retention_days")]
+    pub client_inactive_retention_days: u64,
+    #[serde(default = "default_config_backup_retention_days")]
+    pub config_backup_retention_days: u64,
+    #[serde(default = "default_config_backup_max_count")]
+    pub config_backup_max_count: u64,
 }
 
 /// Top-level `CrabDNS` configuration combining [`BootstrapConfig`] and [`RuntimeConfig`].
@@ -360,6 +366,18 @@ const fn default_split_dns_refresh_interval_secs() -> u64 {
     86_400
 }
 
+const fn default_client_inactive_retention_days() -> u64 {
+    30
+}
+
+const fn default_config_backup_retention_days() -> u64 {
+    30
+}
+
+const fn default_config_backup_max_count() -> u64 {
+    20
+}
+
 pub fn validate_split_dns_refresh_interval(secs: u64) -> Result<()> {
     if secs != 0 && secs < 60 {
         return Err(CoreError::Config(
@@ -478,6 +496,9 @@ impl Default for RuntimeConfig {
             dnssec_strict_clock: false,
             dnssec_auto_rollover: false,
             recursive: RecursiveConfig::default(),
+            client_inactive_retention_days: default_client_inactive_retention_days(),
+            config_backup_retention_days: default_config_backup_retention_days(),
+            config_backup_max_count: default_config_backup_max_count(),
         }
     }
 }

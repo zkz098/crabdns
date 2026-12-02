@@ -72,6 +72,7 @@ pub struct RunningServer {
     llmnr_watch_task: JoinHandle<()>,
     cache_persist_task: JoinHandle<()>,
     log_prune_task: JoinHandle<()>,
+    retention_cleanup_task: JoinHandle<()>,
     cf_cdn_task: JoinHandle<()>,
     tls_watch_task: Option<JoinHandle<()>>,
     acme_renew_task: JoinHandle<()>,
@@ -114,6 +115,7 @@ impl RunningServer {
         join_with_timeout(self.llmnr_watch_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.cache_persist_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.log_prune_task, GRACEFUL_DRAIN_TIMEOUT).await;
+        join_with_timeout(self.retention_cleanup_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.cf_cdn_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_opt_with_timeout(self.tls_watch_task, GRACEFUL_DRAIN_TIMEOUT).await;
         join_with_timeout(self.acme_renew_task, GRACEFUL_DRAIN_TIMEOUT).await;
@@ -558,6 +560,7 @@ struct BackgroundTasks {
     llmnr_watch: JoinHandle<()>,
     cache_persist: JoinHandle<()>,
     log_prune: JoinHandle<()>,
+    retention_cleanup: JoinHandle<()>,
     cf_cdn_speedtest: JoinHandle<()>,
     tls_watch: Option<JoinHandle<()>>,
     sighup: Option<JoinHandle<()>>,
@@ -627,7 +630,12 @@ fn spawn_background_tasks(
             Arc::clone(&storage),
             shutdown_rx.clone(),
         ),
-        log_prune: tasks::spawn_log_prune_task(config, storage, shutdown_rx.clone()),
+        log_prune: tasks::spawn_log_prune_task(
+            Arc::clone(&config),
+            Arc::clone(&storage),
+            shutdown_rx.clone(),
+        ),
+        retention_cleanup: tasks::spawn_retention_cleanup_task(config, storage, shutdown_rx.clone()),
     }
 }
 
@@ -776,6 +784,7 @@ pub async fn spawn_server(mut config: Config) -> anyhow::Result<RunningServer> {
         llmnr_watch_task: bg.llmnr_watch,
         cache_persist_task: bg.cache_persist,
         log_prune_task: bg.log_prune,
+        retention_cleanup_task: bg.retention_cleanup,
         cf_cdn_task: bg.cf_cdn_speedtest,
         tls_watch_task: bg.tls_watch,
         acme_renew_task,

@@ -485,10 +485,8 @@ fn apply_acme_and_storage_flags(next: &mut Config, current: &Config, payload: Co
         payload.acme_cf_api_token,
         current.acme_cf_api_token.as_deref(),
     );
-    next.acme_cf_zone_id = merge_opt_string(
-        payload.acme_cf_zone_id,
-        current.acme_cf_zone_id.as_deref(),
-    );
+    next.acme_cf_zone_id =
+        merge_opt_string(payload.acme_cf_zone_id, current.acme_cf_zone_id.as_deref());
     next.acme_dnspod_secret_id = merge_opt_string(
         payload.acme_dnspod_secret_id,
         current.acme_dnspod_secret_id.as_deref(),
@@ -517,6 +515,15 @@ fn apply_acme_and_storage_flags(next: &mut Config, current: &Config, payload: Co
     }
     if let Some(cf_cdn) = payload.cf_cdn {
         next.cf_cdn = cf_cdn;
+    }
+    if let Some(client_inactive_retention_days) = payload.client_inactive_retention_days {
+        next.client_inactive_retention_days = client_inactive_retention_days;
+    }
+    if let Some(config_backup_retention_days) = payload.config_backup_retention_days {
+        next.config_backup_retention_days = config_backup_retention_days;
+    }
+    if let Some(config_backup_max_count) = payload.config_backup_max_count {
+        next.config_backup_max_count = config_backup_max_count;
     }
 }
 

@@ -99,6 +99,9 @@ impl From<&Config> for ConfigResponse {
             dnssec_strict_clock: cfg.dnssec_strict_clock,
             dnssec_auto_rollover: cfg.dnssec_auto_rollover,
             recursive: cfg.recursive.clone(),
+            client_inactive_retention_days: cfg.client_inactive_retention_days,
+            config_backup_retention_days: cfg.config_backup_retention_days,
+            config_backup_max_count: cfg.config_backup_max_count,
         }
     }
 }
@@ -190,6 +193,9 @@ pub(crate) fn config_to_update_payload(cfg: &Config) -> ConfigUpdatePayload {
         dnssec_strict_clock: Some(cfg.dnssec_strict_clock),
         dnssec_auto_rollover: Some(cfg.dnssec_auto_rollover),
         recursive: Some(cfg.recursive.clone()),
+        client_inactive_retention_days: Some(cfg.client_inactive_retention_days),
+        config_backup_retention_days: Some(cfg.config_backup_retention_days),
+        config_backup_max_count: Some(cfg.config_backup_max_count),
         confirm_timeout_secs: None,
     }
 }

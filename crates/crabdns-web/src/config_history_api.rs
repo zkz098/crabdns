@@ -46,6 +46,13 @@ pub struct ConfirmConfigResponse {
     pub rollback_snapshot_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export)]
+pub struct RetentionCleanupResponse {
+    pub removed_clients: usize,
+    pub removed_backups: usize,
+}
+
 impl ConfigConfirmManager {
     pub fn schedule(&self, state: RouterState, rollback_snapshot_id: String, timeout_secs: u64) {
         let clamped = timeout_secs.clamp(MIN_CONFIRM_TIMEOUT_SECS, MAX_CONFIRM_TIMEOUT_SECS);
@@ -267,4 +274,34 @@ pub(crate) async fn apply_snapshot_rollback(
         state.sessions.clear_all();
     }
     Ok(response)
+}
+
+pub async fn run_retention_cleanup(
+    State(state): State<RouterState>,
+) -> std::result::Result<Json<RetentionCleanupResponse>, (StatusCode, Json<ApiError>)> {
+    let cfg = state.app.config.load();
+    let client_days = cfg.client_inactive_retention_days;
+    let backup_max = cfg.config_backup_max_count;
+    let backup_days = cfg.config_backup_retention_days;
+    let storage = Arc::clone(&state.app.storage);
+
+    let (removed_clients, removed_backups) = tokio::task::spawn_blocking(move || {
+        let removed_clients = if client_days > 0 {
+            let days = i64::try_from(client_days).unwrap_or(i64::MAX / 86_400);
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
+            storage.prune_inactive_clients(cutoff)
+        } else {
+            0
+        };
+        let removed_backups = storage.prune_config_history(backup_max, backup_days)?;
+        Ok::<_, crabdns_storage::StorageError>((removed_clients, removed_backups))
+    })
+    .await
+    .map_err(|err| err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    .map_err(|err| err_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    Ok(Json(RetentionCleanupResponse {
+        removed_clients,
+        removed_backups,
+    }))
 }

@@ -203,6 +203,16 @@ export interface SettingsViewProps {
   onStorageProfileChange: (val: StorageProfile) => void;
   diskMinFreeMb: number;
   onDiskMinFreeMbChange: (val: number) => void;
+  clientInactiveRetentionDays: number;
+  onClientInactiveRetentionDaysChange: (val: number) => void;
+  configBackupRetentionDays: number;
+  onConfigBackupRetentionDaysChange: (val: number) => void;
+  configBackupMaxCount: number;
+  onConfigBackupMaxCountChange: (val: number) => void;
+  cleanupBusy?: boolean;
+  cleanupMessage?: string;
+  cleanupIsError?: boolean;
+  onRunCleanup?: () => Promise<void> | void;
   tlsCertPath: string;
   onTlsCertPathChange: (val: string) => void;
   tlsKeyPath: string;

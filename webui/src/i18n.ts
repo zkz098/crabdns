@@ -687,6 +687,14 @@ const en = {
   backupExportedMsg: "Backup exported",
   backupRestoredMsg: "Backup restored & applied",
   backupInvalidFileMsg: "Invalid backup JSON file",
+  retentionCleanupTitle: "Auto Cleanup & Retention",
+  retentionCleanupDesc:
+    "Automatically prune long-inactive client activity records and old configuration backup snapshots (0 disables a limit).",
+  retentionClientInactiveDaysLabel: "Inactive client retention (days)",
+  retentionBackupDaysLabel: "Config backup retention (days)",
+  retentionBackupMaxCountLabel: "Max config backups to keep",
+  retentionCleanupNowBtn: "Run Cleanup Now",
+  retentionCleanupDoneMsg: "Cleanup complete",
 
   updateTitle: "System Self-Update (SigilUp)",
   updateSubtitle:
@@ -1517,6 +1525,14 @@ const zhCN: Record<TranslationKey, string> = {
   backupExportedMsg: "备份文件已导出",
   backupRestoredMsg: "备份已成功恢复并热生效",
   backupInvalidFileMsg: "无效的备份 JSON 文件",
+  retentionCleanupTitle: "自动清理与数据保留",
+  retentionCleanupDesc:
+    "定期自动清理长期不活跃的客户端记录与过期配置备份快照（设为 0 表示不限制）。",
+  retentionClientInactiveDaysLabel: "不活跃客户端记录保留天数",
+  retentionBackupDaysLabel: "配置备份快照保留天数",
+  retentionBackupMaxCountLabel: "配置备份最大保留份数",
+  retentionCleanupNowBtn: "立即清理",
+  retentionCleanupDoneMsg: "清理完成",
 
   updateTitle: "系统自更新 (SigilUp 后量子混合签名)",
   updateSubtitle:

@@ -10,7 +10,7 @@ use crate::models::Result;
 const CONFIG_HISTORY_PREFIX: &[u8] = b"cfg_hist:";
 const SPLIT_LIST_PREFIX: &[u8] = b"split_list:";
 const SPLIT_LIST_META_PREFIX: &[u8] = b"split_list_meta:";
-const MAX_CONFIG_HISTORY: usize = 20;
+const SECS_PER_DAY: u64 = 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[ts(export)]
@@ -78,19 +78,17 @@ fn unix_now_ms() -> u64 {
 }
 
 impl StorageEngine {
-    /// Records a configuration snapshot and prunes entries beyond `MAX_CONFIG_HISTORY`.
+    /// Records a configuration snapshot and prunes entries according to the configured retention policy.
     pub fn record_config_snapshot(
         &self,
         config: &Config,
         reason: &str,
     ) -> Result<ConfigSnapshotMeta> {
-        let mut keys = Vec::new();
         let mut last_id = 0_u64;
         for guard in self.meta.prefix(CONFIG_HISTORY_PREFIX) {
             let key = guard.key()?;
             if let Some(id) = decode_history_id(&key) {
                 last_id = last_id.max(id);
-                keys.push(key);
             }
         }
 
@@ -112,15 +110,55 @@ impl StorageEngine {
         let bytes = serde_json::to_vec(&record)?;
         self.meta.insert(encode_history_key(next_id), bytes)?;
 
-        let total = keys.len().saturating_add(1);
-        if total > MAX_CONFIG_HISTORY {
-            let to_remove = total - MAX_CONFIG_HISTORY;
-            for old_key in keys.into_iter().take(to_remove) {
-                self.meta.remove(old_key)?;
+        self.prune_config_history(
+            config.config_backup_max_count,
+            config.config_backup_retention_days,
+        )?;
+
+        Ok(meta)
+    }
+
+    /// Prunes configuration snapshots older than `retention_days` (when > 0) and
+    /// trims excess snapshots beyond `max_count` (when > 0).
+    pub fn prune_config_history(&self, max_count: u64, retention_days: u64) -> Result<usize> {
+        let now_secs = i64::try_from(unix_now_ms() / 1000).unwrap_or(i64::MAX);
+        let cutoff_secs = (retention_days > 0).then(|| {
+            let age_secs = i64::try_from(retention_days.saturating_mul(SECS_PER_DAY)).unwrap_or(i64::MAX);
+            now_secs.saturating_sub(age_secs)
+        });
+
+        let mut remaining_keys = Vec::new();
+        let mut to_remove = Vec::new();
+        for guard in self.meta.prefix(CONFIG_HISTORY_PREFIX) {
+            let (key, val) = guard.into_inner()?;
+            let created_at = serde_json::from_slice::<ConfigSnapshotRecord>(&val)
+                .ok()
+                .map(|r| r.meta.created_at);
+            let expired = match (cutoff_secs, created_at) {
+                (Some(cutoff), Some(ts)) => ts < cutoff,
+                (_, None) => true,
+                (None, Some(_)) => false,
+            };
+            if expired {
+                to_remove.push(key);
+            } else {
+                remaining_keys.push(key);
             }
         }
 
-        Ok(meta)
+        if max_count > 0 {
+            let max_keep = usize::try_from(max_count).unwrap_or(usize::MAX);
+            if remaining_keys.len() > max_keep {
+                let excess = remaining_keys.len() - max_keep;
+                to_remove.extend(remaining_keys.into_iter().take(excess));
+            }
+        }
+
+        let removed = to_remove.len();
+        for key in to_remove {
+            self.meta.remove(key)?;
+        }
+        Ok(removed)
     }
 
     /// Lists saved configuration snapshots, newest first.
@@ -229,10 +267,10 @@ mod tests {
         }
 
         let list = storage.list_config_history().expect("list");
-        assert_eq!(list.len(), MAX_CONFIG_HISTORY);
+        assert_eq!(list.len(), 20);
         assert_eq!(list[0].id, last_id);
         assert_eq!(list[0].reason, "update_24");
-        assert_eq!(list[MAX_CONFIG_HISTORY - 1].reason, "update_5");
+        assert_eq!(list[19].reason, "update_5");
 
         let loaded = storage
             .get_config_snapshot(&last_id)
@@ -294,5 +332,65 @@ mod tests {
         let loaded = storage.load_config().expect("load").expect("present");
         assert!(loaded.cf_cdn.enabled);
         assert_eq!(loaded.cache_size, 4096);
+    }
+
+    #[test]
+    fn test_prune_config_history_by_age_and_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageEngine::open(dir.path()).expect("open storage");
+        let now_secs = i64::try_from(unix_now_ms() / 1000).unwrap_or(i64::MAX);
+
+        let old_record = ConfigSnapshotRecord {
+            meta: ConfigSnapshotMeta {
+                id: "100".to_string(),
+                created_at: now_secs - 40 * 86_400,
+                reason: "old_snapshot".to_string(),
+                listen_dns: "127.0.0.1:53".to_string(),
+                upstreams_count: 1,
+                split_dns_count: 0,
+            },
+            config: RuntimeConfig::default(),
+        };
+        storage
+            .meta
+            .insert(
+                encode_history_key(100),
+                serde_json::to_vec(&old_record).expect("serialize"),
+            )
+            .expect("insert old");
+
+        for i in 1..=5_u64 {
+            let rec = ConfigSnapshotRecord {
+                meta: ConfigSnapshotMeta {
+                    id: (200 + i).to_string(),
+                    created_at: now_secs - i64::try_from(i * 3600).unwrap_or(0),
+                    reason: format!("fresh_{i}"),
+                    listen_dns: "127.0.0.1:53".to_string(),
+                    upstreams_count: 1,
+                    split_dns_count: 0,
+                },
+                config: RuntimeConfig::default(),
+            };
+            storage
+                .meta
+                .insert(
+                    encode_history_key(200 + i),
+                    serde_json::to_vec(&rec).expect("serialize"),
+                )
+                .expect("insert fresh");
+        }
+
+        // First prune by age (30 days) and max_count (3): removes 1 expired + 2 oldest fresh = 3
+        let removed = storage.prune_config_history(3, 30).expect("prune");
+        assert_eq!(removed, 3);
+        let list = storage.list_config_history().expect("list");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "205");
+        assert_eq!(list[2].id, "203");
+
+        // Passing 0, 0 disables both retention limits
+        let removed_none = storage.prune_config_history(0, 0).expect("prune none");
+        assert_eq!(removed_none, 0);
+        assert_eq!(storage.list_config_history().expect("list").len(), 3);
     }
 }

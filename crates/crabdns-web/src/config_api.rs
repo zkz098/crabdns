@@ -459,6 +459,15 @@ pub async fn update_config(
     if let Some(recursive) = payload.recursive {
         next.recursive = recursive;
     }
+    if let Some(client_inactive_retention_days) = payload.client_inactive_retention_days {
+        next.client_inactive_retention_days = client_inactive_retention_days;
+    }
+    if let Some(config_backup_retention_days) = payload.config_backup_retention_days {
+        next.config_backup_retention_days = config_backup_retention_days;
+    }
+    if let Some(config_backup_max_count) = payload.config_backup_max_count {
+        next.config_backup_max_count = config_backup_max_count;
+    }
     apply_acme_updates(&mut next, acme_updates)?;
 
     let next_recursor = if next.recursive.enabled {

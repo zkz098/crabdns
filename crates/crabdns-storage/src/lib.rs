@@ -570,6 +570,10 @@ impl StorageEngine {
         self.client_stats.profile_stats_map()
     }
 
+    pub fn prune_inactive_clients(&self, cutoff: chrono::DateTime<chrono::Utc>) -> usize {
+        self.client_stats.prune_inactive(cutoff)
+    }
+
     pub fn client_query_counts(&self) -> Vec<(String, u64)> {
         let mut out: Vec<(String, u64)> = self
             .client_counts

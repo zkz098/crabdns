@@ -36,6 +36,75 @@ pub fn prune_logs_once(storage: &StorageEngine, retention_hours: u64) -> anyhow:
     Ok(storage.prune_older_than(cutoff_ms)?)
 }
 
+pub fn prune_retention_once(
+    storage: &StorageEngine,
+    client_inactive_retention_days: u64,
+    config_backup_max_count: u64,
+    config_backup_retention_days: u64,
+) -> anyhow::Result<(usize, usize)> {
+    let removed_clients = if client_inactive_retention_days > 0 {
+        let days = i64::try_from(client_inactive_retention_days).unwrap_or(i64::MAX / 86_400);
+        let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
+        storage.prune_inactive_clients(cutoff)
+    } else {
+        0
+    };
+    let removed_backups =
+        storage.prune_config_history(config_backup_max_count, config_backup_retention_days)?;
+    Ok((removed_clients, removed_backups))
+}
+
+pub fn spawn_retention_cleanup_task(
+    config: Arc<ArcSwap<Config>>,
+    storage: Arc<StorageEngine>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = delay_interval(Duration::from_secs(300));
+        loop {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let cfg_now = config.load();
+                    let client_days = cfg_now.client_inactive_retention_days;
+                    let backup_max = cfg_now.config_backup_max_count;
+                    let backup_days = cfg_now.config_backup_retention_days;
+                    let st = Arc::clone(&storage);
+                    match tokio::task::spawn_blocking(move || {
+                        prune_retention_once(&st, client_days, backup_max, backup_days)
+                    })
+                    .await
+                    {
+                        Ok(Ok((removed_clients, removed_backups)))
+                            if removed_clients > 0 || removed_backups > 0 =>
+                        {
+                            tracing::info!(
+                                removed_clients,
+                                removed_backups,
+                                client_inactive_retention_days = client_days,
+                                config_backup_max_count = backup_max,
+                                config_backup_retention_days = backup_days,
+                                "pruned inactive client records and expired config backups"
+                            );
+                        }
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(error = %err, "scheduled retention cleanup failed");
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "retention cleanup task panicked");
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn delay_interval(period: Duration) -> tokio::time::Interval {
     let mut interval = tokio::time::interval(period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
