@@ -139,15 +139,43 @@ impl DnsPipeline {
         config: &RecursiveConfig,
         timeout_ms: u64,
     ) -> Result<BuiltinRecursor> {
+        self.build_recursor_with_data_dir(config, timeout_ms, None)
+    }
+
+    pub fn build_recursor_with_data_dir(
+        &self,
+        config: &RecursiveConfig,
+        timeout_ms: u64,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<BuiltinRecursor> {
+        let oe_path = data_dir.map(|d| d.join("recursor_oe.toml"));
         BuiltinRecursor::new_with_dnssec(
             config,
             timeout_ms,
             Some(self.dnssec_validator.trust_anchors()),
             self.dnssec_validator.ntas(),
+            oe_path.as_ref(),
         )
     }
 
     pub fn set_recursive(&self, config: &RecursiveConfig, timeout_ms: u64) -> Result<()> {
+        self.set_recursive_with_data_dir(config, timeout_ms, None)
+    }
+
+    pub fn set_recursive_for_config(&self, cfg: &crate::config::Config) -> Result<()> {
+        self.set_recursive_with_data_dir(
+            &cfg.recursive,
+            cfg.upstream_timeout_ms,
+            Some(std::path::Path::new(&cfg.bootstrap.data_dir)),
+        )
+    }
+
+    pub fn set_recursive_with_data_dir(
+        &self,
+        config: &RecursiveConfig,
+        timeout_ms: u64,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<()> {
         self.local_root_enabled.store(
             config.enabled && config.local_root_zone.unwrap_or(true),
             Ordering::Relaxed,
@@ -155,7 +183,7 @@ impl DnsPipeline {
         self.aggressive_nsec_enabled
             .store(config.aggressive_nsec.unwrap_or(true), Ordering::Relaxed);
         if config.enabled {
-            let built = self.build_recursor(config, timeout_ms)?;
+            let built = self.build_recursor_with_data_dir(config, timeout_ms, data_dir)?;
             self.recursor.store(Some(Arc::new(built)));
         } else {
             self.recursor.store(None);
@@ -182,6 +210,19 @@ impl DnsPipeline {
 
     pub fn clear_nsec_cache(&self) {
         self.nsec_cache.clear();
+    }
+
+    pub fn recursive_status(
+        &self,
+    ) -> (
+        Option<crate::recursor::RecursorStats>,
+        Option<crate::local_root::LocalRootStats>,
+        crate::nsec_cache::NsecCacheStats,
+    ) {
+        let rec = self.recursor.load_full().map(|r| r.stats());
+        let root = self.local_root.load_full().map(|r| r.stats());
+        let nsec = self.nsec_cache.stats();
+        (rec, root, nsec)
     }
 
     pub fn set_llmnr_enabled(&self, enabled: bool) {

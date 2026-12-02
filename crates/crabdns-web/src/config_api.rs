@@ -645,11 +645,12 @@ fn build_recursor_update(
     if !next.recursive.enabled {
         return Ok(RecursorUpdate::Disable);
     }
-    let rec = crabdns_core::BuiltinRecursor::new_with_dnssec_config(
+    let rec = crabdns_core::BuiltinRecursor::new_with_dnssec_config_and_data_dir(
         &next.recursive,
         timeout_ms,
         &next.dnssec_trust_anchors,
         &next.dnssec_ntas,
+        Some(Path::new(&next.bootstrap.data_dir)),
     )
     .map_err(|err| bad_request(err.to_string()))?;
     Ok(RecursorUpdate::Replace(Arc::new(rec)))

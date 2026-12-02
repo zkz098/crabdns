@@ -60,6 +60,7 @@ pub struct RouteTarget {
     pub pool: Arc<UpstreamPool>,
     pub policy: Arc<CompiledUpstreamPolicy>,
     pub is_local_route: bool,
+    pub use_recursor: bool,
     pub scope: Arc<str>,
 }
 
@@ -501,14 +502,14 @@ where
     }
 
     let rule_policy = CompiledUpstreamPolicy::compile(&rule.policy)?;
-    let resolved = groups.resolve_specs_pool(
+    let (resolved, primary_is_recursor) = groups.resolve_target_specs(
         &rule.upstreams,
         &rule_policy,
         timeout_ms,
         strategy,
         bootstrap_dns,
     )?;
-    let is_local_route = rule.is_local.unwrap_or(resolved.is_local);
+    let is_local_route = !primary_is_recursor && rule.is_local.unwrap_or(resolved.is_local);
 
     let qtypes = parse_qtypes(&rule.qtypes)?;
     let client_cidrs = crate::acl::parse_cidr_list(&rule.client_cidrs)?;
@@ -545,6 +546,7 @@ where
         pool: resolved.pool,
         policy: resolved.policy,
         is_local_route,
+        use_recursor: primary_is_recursor,
         scope: Arc::from(format!("split:{scope_fp:016x}")),
     };
 
@@ -646,7 +648,7 @@ fn build_fallback_targets(
         let all_group_refs = explicit_upstreams.iter().all(|s| s.trim().starts_with('@'));
         if all_group_refs && explicit_upstreams.len() > 1 {
             for spec in explicit_upstreams {
-                let resolved = groups.resolve_specs_pool(
+                let (resolved, is_rec) = groups.resolve_target_specs(
                     std::slice::from_ref(spec),
                     &empty_policy,
                     timeout_ms,
@@ -657,12 +659,13 @@ fn build_fallback_targets(
                     target_uid: next_route_target_uid(),
                     pool: resolved.pool,
                     policy: resolved.policy,
-                    is_local_route: resolved.is_local,
+                    is_local_route: !is_rec && resolved.is_local,
+                    use_recursor: is_rec,
                     scope: Arc::from(format!("split-fb:{:016x}", resolved.fingerprint)),
                 });
             }
         } else {
-            let resolved = groups.resolve_specs_pool(
+            let (resolved, is_rec) = groups.resolve_target_specs(
                 explicit_upstreams,
                 &empty_policy,
                 timeout_ms,
@@ -673,7 +676,8 @@ fn build_fallback_targets(
                 target_uid: next_route_target_uid(),
                 pool: resolved.pool,
                 policy: resolved.policy,
-                is_local_route: resolved.is_local,
+                is_local_route: !is_rec && resolved.is_local,
+                use_recursor: is_rec,
                 scope: Arc::from(format!("split-fb:{:016x}", resolved.fingerprint)),
             });
         }
@@ -686,6 +690,7 @@ fn build_fallback_targets(
             pool: g.pool,
             policy: g.policy,
             is_local_route: g.is_local,
+            use_recursor: false,
             scope: Arc::from(format!("split-fb:{fp:016x}")),
         });
     }
@@ -724,9 +729,10 @@ where
     let fallback_target = if rule.fallback_upstreams.is_empty() {
         None
     } else {
-        let resolved = groups.resolve_specs_pool(
+        let policy = CompiledUpstreamPolicy::default();
+        let (resolved, is_rec) = groups.resolve_target_specs(
             &rule.fallback_upstreams,
-            &CompiledUpstreamPolicy::default(),
+            &policy,
             timeout_ms,
             strategy,
             bootstrap_dns,
@@ -735,7 +741,8 @@ where
             target_uid: next_route_target_uid(),
             pool: resolved.pool,
             policy: resolved.policy,
-            is_local_route: resolved.is_local,
+            is_local_route: !is_rec && resolved.is_local,
+            use_recursor: is_rec,
             scope: Arc::from(format!("split-rip:{:016x}", resolved.fingerprint)),
         })
     };

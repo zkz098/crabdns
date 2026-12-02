@@ -1,7 +1,10 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 import { t } from "../../i18n";
 import type { BlockMode } from "../../types/BlockMode";
+import type { LocalRootStats } from "../../types/LocalRootStats";
+import type { RecursiveIpMode } from "../../types/RecursiveIpMode";
 import type { RecursiveQnameMinimization } from "../../types/RecursiveQnameMinimization";
+import type { RecursiveStatsResponse } from "../../types/RecursiveStatsResponse";
 import type { RootProbeReport } from "../../types/RootProbeReport";
 import type { RootServerProbeResult } from "../../types/RootServerProbeResult";
 import type { UpstreamStrategy } from "../../types/UpstreamStrategy";
@@ -34,10 +37,55 @@ const QNAME_MIN_OPTIONS: SelectOption<RecursiveQnameMinimization>[] = [
   { value: "strict", label: () => t("settingsRecursiveQnameStrict") },
 ];
 
+const IP_MODE_OPTIONS: SelectOption<RecursiveIpMode>[] = [
+  { value: "auto", label: () => t("settingsRecursiveIpAuto") },
+  { value: "dual_stack", label: () => t("settingsRecursiveIpDual") },
+  { value: "ipv4_only", label: () => t("settingsRecursiveIpV4") },
+  { value: "ipv6_only", label: () => t("settingsRecursiveIpV6") },
+];
+
 export function BasicSettingsSection(props: SettingsViewProps) {
   const [probingRoots, setProbingRoots] = createSignal(false);
   const [rootProbeReport, setRootProbeReport] = createSignal<RootProbeReport | null>(null);
   const [rootProbeError, setRootProbeError] = createSignal("");
+  const [refreshingRootZone, setRefreshingRootZone] = createSignal(false);
+  const [rootRefreshStatus, setRootRefreshStatus] = createSignal("");
+  const [recursiveStats, setRecursiveStats] = createSignal<RecursiveStatsResponse | null>(null);
+
+  async function fetchRecursiveStats() {
+    try {
+      const res = await fetch("/api/recursive/stats");
+      if (res.ok) {
+        const data: RecursiveStatsResponse = await res.json();
+        setRecursiveStats(data);
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }
+
+  onMount(() => {
+    void fetchRecursiveStats();
+  });
+
+  async function handleRefreshRootZone() {
+    setRefreshingRootZone(true);
+    setRootRefreshStatus("");
+    try {
+      const res = await fetch("/api/recursive/root-zone/refresh", { method: "POST" });
+      if (!res.ok) {
+        setRootRefreshStatus(`HTTP ${res.status}`);
+        return;
+      }
+      const data: LocalRootStats = await res.json();
+      setRootRefreshStatus(`TLDs: ${data.tld_count} · NSEC: ${data.nsec_count}`);
+      await fetchRecursiveStats();
+    } catch (err) {
+      setRootRefreshStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingRootZone(false);
+    }
+  }
 
   const groupedRootResults = createMemo(() => {
     const report = rootProbeReport();
@@ -244,6 +292,154 @@ export function BasicSettingsSection(props: SettingsViewProps) {
               }
             />
           </div>
+        </div>
+
+        {/* Advanced Recursive Options (RFC 8806, RFC 8198, RFC 9539, IPv6, EDNS) */}
+        <div
+          class={`grid grid-cols-1 sm:grid-cols-3 gap-3 transition-opacity duration-150 ${
+            props.recursive.enabled ? "opacity-100" : "opacity-60"
+          }`}
+        >
+          <div>
+            <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1.5">
+              {t("settingsRecursiveIpModeLabel")}
+            </label>
+            <SelectMenu
+              value={props.recursive.ipv6_mode ?? "auto"}
+              options={IP_MODE_OPTIONS}
+              onChange={(val) =>
+                props.onRecursiveChange({
+                  ...props.recursive,
+                  ipv6_mode: val as RecursiveIpMode,
+                })
+              }
+              class="w-full"
+            />
+          </div>
+          <div>
+            <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1.5">
+              {t("settingsRecursiveEdnsLenLabel")}
+            </label>
+            <input
+              type="number"
+              min={512}
+              max={4096}
+              value={props.recursive.edns_payload_len ?? 1232}
+              onInput={(e) => {
+                const n = Number.parseInt(e.currentTarget.value, 10);
+                props.onRecursiveChange({
+                  ...props.recursive,
+                  edns_payload_len: Number.isFinite(n) ? n : undefined,
+                });
+              }}
+              class={NUMBER_INPUT_CLASS}
+            />
+          </div>
+          <div>
+            <label class="block text-xs text-[#666666] dark:text-[#a1a1aa] mb-1.5">
+              {t("settingsRecursiveRootUrlLabel")}
+            </label>
+            <input
+              type="text"
+              placeholder="https://www.internic.net/domain/root.zone"
+              value={props.recursive.root_zone_url ?? ""}
+              onInput={(e) =>
+                props.onRecursiveChange({
+                  ...props.recursive,
+                  root_zone_url: e.currentTarget.value.trim() || undefined,
+                })
+              }
+              class={NUMBER_INPUT_CLASS}
+            />
+          </div>
+        </div>
+
+        <div
+          class={`grid grid-cols-1 sm:grid-cols-3 gap-3 transition-opacity duration-150 ${
+            props.recursive.enabled ? "opacity-100" : "opacity-60"
+          }`}
+        >
+          <ToggleRow
+            label={t("settingsRecursiveOeLabel")}
+            checked={props.recursive.opportunistic_encryption ?? false}
+            onChange={(checked) =>
+              props.onRecursiveChange({
+                ...props.recursive,
+                opportunistic_encryption: checked,
+              })
+            }
+          />
+          <ToggleRow
+            label={t("settingsRecursiveLocalRootLabel")}
+            checked={props.recursive.local_root_zone ?? true}
+            onChange={(checked) =>
+              props.onRecursiveChange({
+                ...props.recursive,
+                local_root_zone: checked,
+              })
+            }
+          />
+          <ToggleRow
+            label={t("settingsRecursiveAggressiveNsecLabel")}
+            checked={props.recursive.aggressive_nsec ?? true}
+            onChange={(checked) =>
+              props.onRecursiveChange({
+                ...props.recursive,
+                aggressive_nsec: checked,
+              })
+            }
+          />
+        </div>
+
+        {/* Live Recursive Observability & Root Zone Refresh */}
+        <div class="border-t border-[#eaeaea] dark:border-[#262626] pt-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={refreshingRootZone()}
+              onClick={() => void handleRefreshRootZone()}
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#eaeaea] dark:border-[#262626] bg-[#fafafa] dark:bg-[#141414] text-xs font-medium text-[#171717] dark:text-[#ededed] hover:border-[#d4d4d8] dark:hover:border-[#404040] disabled:opacity-50 cursor-pointer"
+            >
+              <span
+                class={
+                  refreshingRootZone()
+                    ? "i-ri-loader-4-line animate-spin text-sm"
+                    : "i-ri-refresh-line text-sm"
+                }
+              />
+              <span>
+                {refreshingRootZone()
+                  ? t("settingsRecursiveRefreshingRoot")
+                  : t("settingsRecursiveRefreshRootBtn")}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void fetchRecursiveStats()}
+              class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[#eaeaea] dark:border-[#262626] bg-[#fafafa] dark:bg-[#141414] text-xs text-[#666666] dark:text-[#a1a1aa] hover:border-[#d4d4d8] dark:hover:border-[#404040] cursor-pointer"
+            >
+              <span>{t("settingsRecursiveStatsBtn")}</span>
+            </button>
+            <Show when={rootRefreshStatus()}>
+              <span class="text-xs font-mono text-[#666666] dark:text-[#a1a1aa]">
+                {rootRefreshStatus()}
+              </span>
+            </Show>
+          </div>
+          <Show when={recursiveStats()}>
+            {(st) => (
+              <span class="text-xs font-mono tabular-nums text-[#666666] dark:text-[#a1a1aa]">
+                {st().recursor
+                  ? `Q: ${st().recursor!.queries_total} · IPv6: ${st().recursor!.ipv6_active ? "on" : "off"}`
+                  : "Recursor: off"}{" "}
+                ·{" "}
+                {st().local_root
+                  ? `Root: ${st().local_root!.tld_count} TLDs (hits ${st().local_root!.apex_hits + st().local_root!.ds_hits + st().local_root!.nsec_nxdomain_hits})`
+                  : "Root: unloaded"}{" "}
+                · NSEC/3: {st().nsec_cache.nodata_hits + st().nsec_cache.nxdomain_hits} hits
+              </span>
+            )}
+          </Show>
         </div>
 
         {/* Root Server Reachability & Latency Test */}

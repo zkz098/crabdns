@@ -225,6 +225,51 @@ impl UpstreamGroupRegistry {
         })
     }
 
+    pub fn resolve_target_specs(
+        &self,
+        specs: &[String],
+        policy: &CompiledUpstreamPolicy,
+        default_timeout_ms: u64,
+        default_strategy: UpstreamStrategy,
+        bootstrap_dns: &[String],
+    ) -> Result<(ResolvedSpecsPool, bool)> {
+        let is_rec = specs.iter().any(|s| {
+            s.trim()
+                .eq_ignore_ascii_case(crate::recursor::RECURSIVE_UPSTREAM_LABEL)
+        });
+        if is_rec {
+            let pool = Arc::new(UpstreamPool::new_with_bootstrap(
+                &["127.0.0.1:53".to_string()],
+                default_timeout_ms,
+                default_strategy,
+                bootstrap_dns,
+            )?);
+            let fingerprint = hash_pool_and_policy(
+                &pool,
+                Some(crate::recursor::RECURSIVE_UPSTREAM_LABEL),
+                policy,
+            );
+            return Ok((
+                ResolvedSpecsPool {
+                    pool,
+                    policy: Arc::new(policy.clone()),
+                    is_local: false,
+                    fingerprint,
+                    fallback_groups: Vec::new(),
+                },
+                true,
+            ));
+        }
+        let resolved = self.resolve_specs_pool(
+            specs,
+            policy,
+            default_timeout_ms,
+            default_strategy,
+            bootstrap_dns,
+        )?;
+        Ok((resolved, false))
+    }
+
     pub fn resolve_specs_pool(
         &self,
         specs: &[String],

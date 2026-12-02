@@ -8,6 +8,8 @@ use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use moka::sync::Cache;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::edns::has_dnssec_ok;
 use crate::nsec3_cache::Nsec3Store;
@@ -26,10 +28,14 @@ struct CachedNsecEntry {
 }
 
 /// Snapshot of runtime counters for [`AggressiveNsecCache`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct NsecCacheStats {
+    #[ts(type = "number")]
     pub ingested: u64,
+    #[ts(type = "number")]
     pub nodata_hits: u64,
+    #[ts(type = "number")]
     pub nxdomain_hits: u64,
 }
 

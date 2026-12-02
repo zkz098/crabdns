@@ -122,6 +122,7 @@ pub async fn resume_blocking(State(state): State<RouterState>) -> Json<BlockingS
 
 pub async fn flush_cache(State(state): State<RouterState>) -> Json<OkResponse> {
     state.app.pipeline.cache().flush();
+    state.app.pipeline.clear_nsec_cache();
     let storage = Arc::clone(&state.app.storage);
     match tokio::task::spawn_blocking(move || storage.clear_dns_cache()).await {
         Ok(Ok(())) => {}

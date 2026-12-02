@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +10,8 @@ use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{RData, Record};
 use hickory_resolver::TtlConfig;
 use hickory_resolver::config::{
-    OpportunisticEncryption, OpportunisticEncryptionConfig, ResolverOpts,
+    OpportunisticEncryption, OpportunisticEncryptionConfig, OpportunisticEncryptionPersistence,
+    ResolverOpts,
 };
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
@@ -164,14 +166,22 @@ impl Default for RecursiveConfig {
 }
 
 /// Snapshot of runtime counters for [`BuiltinRecursor`].
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct RecursorStats {
+    #[ts(type = "number")]
     pub queries_total: u64,
+    #[ts(type = "number")]
     pub queries_succeeded: u64,
+    #[ts(type = "number")]
     pub queries_nxdomain: u64,
+    #[ts(type = "number")]
     pub queries_nodata: u64,
+    #[ts(type = "number")]
     pub queries_dnssec_bogus: u64,
+    #[ts(type = "number")]
     pub queries_timeout: u64,
+    #[ts(type = "number")]
     pub queries_failed: u64,
     pub ipv6_active: bool,
 }
@@ -350,6 +360,7 @@ fn build_recursor_options(
     config: &RecursiveConfig,
     use_v4: bool,
     use_v6: bool,
+    oe_state_path: Option<&PathBuf>,
 ) -> Result<RecursorOptions> {
     let mut options = RecursorOptions {
         case_randomization: config.case_randomization,
@@ -377,7 +388,13 @@ fn build_recursor_options(
         response_cache_size: config.response_cache_size.unwrap_or(0),
         opportunistic_encryption: if config.opportunistic_encryption.unwrap_or(false) {
             OpportunisticEncryption::Enabled {
-                config: OpportunisticEncryptionConfig::default(),
+                config: OpportunisticEncryptionConfig {
+                    persistence: oe_state_path.map(|p| OpportunisticEncryptionPersistence {
+                        path: p.clone(),
+                        save_interval: Duration::from_secs(600),
+                    }),
+                    ..OpportunisticEncryptionConfig::default()
+                },
             }
         } else {
             OpportunisticEncryption::Disabled
@@ -500,7 +517,7 @@ pub struct BuiltinRecursor {
 impl BuiltinRecursor {
     /// Builds a [`BuiltinRecursor`] from [`RecursiveConfig`] and per-query timeout.
     pub fn new(config: &RecursiveConfig, timeout_ms: u64) -> Result<Self> {
-        Self::new_with_dnssec(config, timeout_ms, None, Arc::new(NtaList::default()))
+        Self::new_with_dnssec(config, timeout_ms, None, Arc::new(NtaList::default()), None)
     }
 
     /// Builds a [`BuiltinRecursor`] using raw trust anchor lines and NTA entries.
@@ -510,6 +527,24 @@ impl BuiltinRecursor {
         trust_anchor_lines: &[String],
         ntas: &[crate::dnssec_anchors::DnssecNta],
     ) -> Result<Self> {
+        Self::new_with_dnssec_config_and_data_dir(
+            config,
+            timeout_ms,
+            trust_anchor_lines,
+            ntas,
+            None,
+        )
+    }
+
+    /// Builds a [`BuiltinRecursor`] with trust anchors, NTAs, and optional `data_dir`
+    /// for persisting RFC 9539 opportunistic encryption state.
+    pub fn new_with_dnssec_config_and_data_dir(
+        config: &RecursiveConfig,
+        timeout_ms: u64,
+        trust_anchor_lines: &[String],
+        ntas: &[crate::dnssec_anchors::DnssecNta],
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let anchors = if trust_anchor_lines.is_empty() {
             None
         } else {
@@ -518,7 +553,8 @@ impl BuiltinRecursor {
             )?))
         };
         let compiled_ntas = Arc::new(NtaList::compile(ntas)?);
-        Self::new_with_dnssec(config, timeout_ms, anchors, compiled_ntas)
+        let oe_path = data_dir.map(|d| d.join("recursor_oe.toml"));
+        Self::new_with_dnssec(config, timeout_ms, anchors, compiled_ntas, oe_path.as_ref())
     }
 
     /// Builds a [`BuiltinRecursor`] with optional custom DNSSEC trust anchors and NTAs.
@@ -527,11 +563,12 @@ impl BuiltinRecursor {
         timeout_ms: u64,
         trust_anchors: Option<Arc<TrustAnchors>>,
         ntas: Arc<NtaList>,
+        oe_state_path: Option<&PathBuf>,
     ) -> Result<Self> {
         let (use_v4, use_v6) =
             resolve_ip_family_flags(config.ipv6_mode.unwrap_or(RecursiveIpMode::Auto));
         let roots = build_root_hints(config, use_v4, use_v6)?;
-        let options = build_recursor_options(config, use_v4, use_v6)?;
+        let options = build_recursor_options(config, use_v4, use_v6, oe_state_path)?;
 
         let validating = if config.dnssec_validate {
             let mut dnssec_cfg = DnssecConfig::default();

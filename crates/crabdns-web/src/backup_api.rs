@@ -655,7 +655,7 @@ pub(crate) fn apply_compiled_to_pipeline(
     pipe.set_rdns_enabled(next.rdns_enabled);
     pipe.set_safesearch(next.safesearch.clone());
     pipe.set_blocked_services(next.blocked_services.clone());
-    if let Err(err) = pipe.set_recursive(&next.recursive, next.upstream_timeout_ms) {
+    if let Err(err) = pipe.set_recursive_for_config(next) {
         tracing::warn!(error = %err, "failed to apply recursive resolver config from backup");
     }
     let _ = pipe.reload_dns64(next.dns64_enabled, &next.dns64_prefixes);

@@ -88,6 +88,10 @@ impl DnsPipeline {
             return;
         };
         let validator = Arc::clone(&self.dnssec_validator);
+        let nsec_cache = self
+            .aggressive_nsec_enabled
+            .load(Ordering::Relaxed)
+            .then(|| Arc::clone(&self.nsec_cache));
         let budget = recursor.as_ref().map_or_else(
             || upstream.query_budget(),
             |r| r.timeout().saturating_add(Duration::from_millis(250)),
@@ -105,8 +109,17 @@ impl DnsPipeline {
                 else {
                     return;
                 };
-                guard.inserted =
-                    cache_upstream_response(&guard.cache, guard.key.clone(), &resp_bytes);
+                if let Ok(msg) = Message::from_vec(&resp_bytes) {
+                    if let Some(nc) = nsec_cache {
+                        nc.ingest_validated_message(&msg);
+                    }
+                    guard.inserted = cache_upstream_response_msg(
+                        &guard.cache,
+                        guard.key.clone(),
+                        &resp_bytes,
+                        &msg,
+                    );
+                }
                 return;
             }
             let Ok(Ok((mut resp_bytes, _))) =

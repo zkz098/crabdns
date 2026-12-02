@@ -123,7 +123,7 @@ impl DnsPipeline {
                     pool: Arc::clone(&m.target.pool),
                     cache_scope,
                     is_local_route: m.target.is_local_route,
-                    use_recursor: false,
+                    use_recursor: m.target.use_recursor,
                     upstream_policy: Some(merged_policy),
                 };
             }
@@ -265,6 +265,7 @@ impl DnsPipeline {
                 pool: Arc::clone(&default_route.pool),
                 policy: default_policy,
                 is_local_route: default_route.is_local_route,
+                use_recursor: default_route.use_recursor,
                 scope: Arc::from(default_route.cache_scope.as_deref().unwrap_or("default")),
             });
         }
@@ -272,8 +273,11 @@ impl DnsPipeline {
         let mut primary = plan.primary;
         let mut response_ip = plan.response_ip;
         let mut is_local_route = primary.is_local_route;
-        if !primary.pool.has_healthy_endpoint()
-            && let Some(pos) = fallbacks.iter().position(|f| f.pool.has_healthy_endpoint())
+        if !primary.use_recursor
+            && !primary.pool.has_healthy_endpoint()
+            && let Some(pos) = fallbacks
+                .iter()
+                .position(|f| f.use_recursor || f.pool.has_healthy_endpoint())
         {
             let promoted = fallbacks.remove(pos);
             let old_primary = std::mem::replace(&mut primary, promoted);
@@ -307,7 +311,7 @@ impl DnsPipeline {
             pool: primary.pool,
             cache_scope,
             is_local_route,
-            use_recursor: false,
+            use_recursor: primary.use_recursor,
             upstream_policy: Some(merged_policy),
             fallbacks,
             fallback_on_nxdomain: plan.fallback_on_nxdomain,
@@ -677,6 +681,22 @@ impl DnsPipeline {
             Some(&target.policy),
             target.is_local_route,
         );
+        if target.use_recursor
+            && let Some(recursor) = self.recursor.load_full()
+        {
+            if let Some(hit) = self.try_local_recursive_shortcuts(request, target_flags) {
+                return Ok(hit);
+            }
+            return recursor
+                .query_message(request)
+                .await
+                .map_err(|err| match err {
+                    RecursorQueryError::DnssecBogus(_) => {
+                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
+                    }
+                    other => ExchangeError::UpstreamFailed(other.to_string()),
+                });
+        }
         let ecs_cfg = target.policy.resolve_ecs_config(global_ecs);
         let ecs_subnet = resolve_ecs_subnet(&ecs_cfg, meta.client_addr.ip());
         let query_wire =

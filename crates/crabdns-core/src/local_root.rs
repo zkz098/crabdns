@@ -8,6 +8,8 @@ use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use hickory_proto::serialize::txt::{Parser, parse_ttl};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::edns::has_dnssec_ok;
 use crate::error::{CoreError, Result};
@@ -24,10 +26,14 @@ struct RootNsecEntry {
 }
 
 /// Snapshot of runtime counters for [`LocalRootZone`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
 pub struct LocalRootStats {
+    #[ts(type = "number")]
     pub apex_hits: u64,
+    #[ts(type = "number")]
     pub ds_hits: u64,
+    #[ts(type = "number")]
     pub nsec_nxdomain_hits: u64,
     pub tld_count: usize,
     pub nsec_count: usize,
@@ -436,6 +442,12 @@ pub async fn fetch_and_store_root_zone(url: &str, cache_path: &Path) -> Result<A
         .await
         .map_err(|e| CoreError::Upstream(format!("failed to read root zone body: {e}")))?;
     let parsed = Arc::new(LocalRootZone::from_zone_text(&body)?);
+    if parsed.root_soa.is_none() || parsed.known_tlds.len() < 100 {
+        return Err(CoreError::Config(
+            "downloaded root zone failed sanity check (missing SOA or insufficient TLDs)"
+                .to_string(),
+        ));
+    }
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

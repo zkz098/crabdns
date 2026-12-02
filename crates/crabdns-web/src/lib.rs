@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use crabdns_core::{
-    BlockedServiceInfo, CacheStats, Config, DnsPipeline, FilterStats, QueryEvent, RootProbeReport,
-    UpstreamCapabilities, UpstreamStatus, list_blocked_services, probe_root_servers,
-    probe_upstreams as probe_upstream_caps,
+    BlockedServiceInfo, CacheStats, Config, DEFAULT_ROOT_ZONE_URL, DnsPipeline, FilterStats,
+    LocalRootStats, NsecCacheStats, QueryEvent, RecursorStats, RootProbeReport,
+    UpstreamCapabilities, UpstreamStatus, fetch_and_store_root_zone, list_blocked_services,
+    probe_root_servers, probe_upstreams as probe_upstream_caps,
 };
 use crabdns_storage::{LogsFilter, StatsSnapshot, StorageEngine};
 use rust_embed::Embed;
@@ -303,6 +304,11 @@ pub fn build_router_with_managers_and_shutdown(
         )
         .route("/api/upstreams/probe", post(probe_upstream_capabilities))
         .route("/api/recursive/probe", post(probe_recursive_roots))
+        .route("/api/recursive/stats", get(get_recursive_stats))
+        .route(
+            "/api/recursive/root-zone/refresh",
+            post(refresh_recursive_root_zone),
+        )
         .route("/api/auth/settings", put(auth::update_auth))
         .route("/api/update/status", get(update_api::get_update_status))
         .route("/api/update/check", post(update_api::check_update))
@@ -490,6 +496,52 @@ async fn probe_upstream_capabilities(
             )
         })?;
     Ok(Json(results))
+}
+
+#[derive(Debug, Serialize, TS)]
+#[ts(export)]
+pub struct RecursiveStatsResponse {
+    pub enabled: bool,
+    pub recursor: Option<RecursorStats>,
+    pub local_root: Option<LocalRootStats>,
+    pub nsec_cache: NsecCacheStats,
+}
+
+async fn get_recursive_stats(State(state): State<RouterState>) -> Json<RecursiveStatsResponse> {
+    let enabled = state.app.config.load().recursive.enabled;
+    let (recursor, local_root, nsec_cache) = state.app.pipeline.recursive_status();
+    Json(RecursiveStatsResponse {
+        enabled,
+        recursor,
+        local_root,
+        nsec_cache,
+    })
+}
+
+async fn refresh_recursive_root_zone(
+    State(state): State<RouterState>,
+) -> Result<Json<LocalRootStats>, (StatusCode, Json<subscriptions::ApiError>)> {
+    let cfg = state.app.config.load();
+    let cache_path = std::path::PathBuf::from(&cfg.bootstrap.data_dir).join("root.zone");
+    let url = cfg
+        .recursive
+        .root_zone_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_ROOT_ZONE_URL);
+    let zone = fetch_and_store_root_zone(url, &cache_path)
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(subscriptions::ApiError {
+                    error: err.to_string(),
+                }),
+            )
+        })?;
+    let root_stats = zone.stats();
+    state.app.pipeline.swap_local_root(Some(zone));
+    Ok(Json(root_stats))
 }
 
 async fn probe_recursive_roots(State(state): State<RouterState>) -> Json<RootProbeReport> {

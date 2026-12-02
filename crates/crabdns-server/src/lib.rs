@@ -312,7 +312,7 @@ fn configure_pipeline(
     pipeline.set_suppress_local_domain_logs(cfg.suppress_local_domain_logs);
     pipeline.set_safesearch(cfg.safesearch.clone());
     pipeline.set_blocked_services(cfg.blocked_services.clone());
-    pipeline.set_recursive(&cfg.recursive, cfg.upstream_timeout_ms)?;
+    pipeline.set_recursive_for_config(cfg)?;
     pipeline.reload_dns64(cfg.dns64_enabled, &cfg.dns64_prefixes)?;
     pipeline.set_svcb_sanitization(cfg.svcb_strip_ech, cfg.svcb_strip_hints);
     pipeline.reload_cf_cdn(cfg.cf_cdn.clone());
