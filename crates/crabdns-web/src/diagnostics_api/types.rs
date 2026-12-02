@@ -1,3 +1,4 @@
+use crabdns_core::{LocalRootStats, NsecCacheStats, RecursorStats};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -45,6 +46,14 @@ pub struct SystemHealthMetrics {
     pub total_queries: u64,
     #[ts(type = "number")]
     pub cache_entries: u64,
+    pub recursive_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recursor: Option<RecursorStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_root: Option<LocalRootStats>,
+    pub nsec_cache: NsecCacheStats,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

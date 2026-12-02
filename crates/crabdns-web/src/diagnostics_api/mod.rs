@@ -68,6 +68,7 @@ pub async fn run_system_diagnostics(
         &cfg.split_dns,
     );
     let auth_item = checks_core::check_webui_auth(cfg.web_auth_enabled, &cfg.web_password_hash);
+    let recursive_item = checks_extended::check_recursive_resolver(&state, &cfg);
     let open_resolver_item = checks_extended::check_open_resolver_risk(&cfg);
     let dnssec_clock_item = checks_extended::check_dnssec_and_clock(&cfg);
     let cache_item = checks_extended::check_cache_config(&cfg, &state);
@@ -79,6 +80,7 @@ pub async fn run_system_diagnostics(
         drops_item,
         upstream_item,
         bootstrap_item,
+        recursive_item,
         loop_item,
         auth_item,
         tls_item,
@@ -112,15 +114,22 @@ fn collect_health_metrics(state: &RouterState) -> SystemHealthMetrics {
     let upstreams = state.app.pipeline.upstream().health_snapshot();
     let cache_stats = state.app.pipeline.cache().stats();
     let query_stats = state.app.storage.stats_snapshot();
+    let recursive_enabled = state.app.config.load().recursive.enabled;
+    let (recursor, local_root, nsec_cache) = state.app.pipeline.recursive_status();
 
-    compute_health_metrics(
+    let mut metrics = compute_health_metrics(
         latency.sum_secs,
         latency.count,
         &upstreams,
         &cache_stats,
         query_stats.total_queries,
         query_stats.error_queries,
-    )
+    );
+    metrics.recursive_enabled = recursive_enabled;
+    metrics.recursor = recursor;
+    metrics.local_root = local_root;
+    metrics.nsec_cache = nsec_cache;
+    metrics
 }
 
 pub(crate) fn compute_health_metrics(
@@ -176,6 +185,10 @@ pub(crate) fn compute_health_metrics(
         error_rate_pct,
         total_queries,
         cache_entries: cache_stats.entries,
+        recursive_enabled: false,
+        recursor: None,
+        local_root: None,
+        nsec_cache: crabdns_core::NsecCacheStats::default(),
     }
 }
 

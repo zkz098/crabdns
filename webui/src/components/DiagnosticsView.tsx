@@ -14,6 +14,7 @@ const ITEM_TITLE_KEYS: Record<string, TranslationKey> = {
   udp_inflight_drops: "diagItemUdpDrops",
   upstream_health: "diagItemUpstreamHealth",
   bootstrap_dns: "diagItemBootstrapDns",
+  recursive_resolver: "diagItemRecursiveResolver",
   forwarding_loop: "diagItemForwardingLoop",
   webui_auth: "diagItemWebuiAuth",
   tls_cert_health: "diagItemTlsCert",
@@ -318,6 +319,62 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                   }
                 />
               </div>
+
+              {/* Recursive Mode Metrics */}
+              <Show when={r().metrics.recursive_enabled}>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <HealthMetricCard
+                    label={t("diagMetricRecursorQueries")}
+                    value={
+                      r().metrics.recursor
+                        ? r().metrics.recursor!.queries_total.toLocaleString()
+                        : "-"
+                    }
+                    subLabel={
+                      r().metrics.recursor
+                        ? `IPv6: ${r().metrics.recursor!.ipv6_active ? "on" : "off"} · Timeout: ${r().metrics.recursor!.queries_timeout}`
+                        : t("diagMetricNoData")
+                    }
+                    icon="i-ri-git-branch-line"
+                    tone={
+                      !r().metrics.recursor
+                        ? "error"
+                        : r().metrics.recursor!.queries_dnssec_bogus > 0 ||
+                            r().metrics.recursor!.queries_timeout > 0
+                          ? "warn"
+                          : "ok"
+                    }
+                  />
+                  <HealthMetricCard
+                    label={t("diagMetricLocalRoot")}
+                    value={
+                      r().metrics.local_root
+                        ? `${r().metrics.local_root!.tld_count.toLocaleString()} TLDs`
+                        : "-"
+                    }
+                    subLabel={
+                      r().metrics.local_root
+                        ? `${(r().metrics.local_root!.apex_hits + r().metrics.local_root!.ds_hits + r().metrics.local_root!.nsec_nxdomain_hits).toLocaleString()} hits · ${r().metrics.local_root!.nsec_count.toLocaleString()} NSEC`
+                        : t("diagMetricNoData")
+                    }
+                    icon="i-ri-global-line"
+                    tone={r().metrics.local_root ? "ok" : "neutral"}
+                  />
+                  <HealthMetricCard
+                    label={t("diagMetricAggressiveNsec")}
+                    value={(
+                      r().metrics.nsec_cache.nodata_hits + r().metrics.nsec_cache.nxdomain_hits
+                    ).toLocaleString()}
+                    subLabel={`${r().metrics.nsec_cache.ingested.toLocaleString()} cached (NODATA ${r().metrics.nsec_cache.nodata_hits} · NX ${r().metrics.nsec_cache.nxdomain_hits})`}
+                    icon="i-ri-flashlight-line"
+                    tone={
+                      r().metrics.nsec_cache.nodata_hits + r().metrics.nsec_cache.nxdomain_hits > 0
+                        ? "ok"
+                        : "neutral"
+                    }
+                  />
+                </div>
+              </Show>
 
               {/* Metadata Row */}
               <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 border-t border-[#eaeaea] dark:border-[#262626] text-[11px] text-[#666666] dark:text-[#a1a1aa]">
