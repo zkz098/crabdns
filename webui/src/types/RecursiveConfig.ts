@@ -31,7 +31,7 @@ ns_recursion_limit?: number,
  */
 ns_cache_size?: number, 
 /**
- * Internal recursor response cache capacity (default: 0, converged to outer `DnsCache`).
+ * Internal recursor response cache capacity (default: 16384).
  */
 response_cache_size?: number | null, 
 /**

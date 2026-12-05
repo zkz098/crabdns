@@ -18,7 +18,8 @@ use crate::error::{CoreError, Result};
 const DEFAULT_EDNS_PAYLOAD_LEN: u16 = 1232;
 const DEFAULT_RECURSION_LIMIT: u8 = 24;
 const DEFAULT_NS_RECURSION_LIMIT: u8 = 24;
-const DEFAULT_NS_CACHE_SIZE: usize = 2_048;
+const DEFAULT_NS_CACHE_SIZE: usize = 4_096;
+const DEFAULT_RESPONSE_CACHE_SIZE: u64 = 16_384;
 
 /// QNAME minimization mode (RFC 9156) for the built-in recursive resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
@@ -83,7 +84,7 @@ pub struct RecursiveConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub ns_cache_size: Option<usize>,
-    /// Internal recursor response cache capacity (default: 0, converged to outer `DnsCache`).
+    /// Internal recursor response cache capacity (default: 16384).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number | null")]
@@ -425,7 +426,9 @@ pub(crate) fn build_recursor_options(
             .ns_cache_size
             .unwrap_or(DEFAULT_NS_CACHE_SIZE)
             .max(64),
-        response_cache_size: config.response_cache_size.unwrap_or(4_096),
+        response_cache_size: config
+            .response_cache_size
+            .unwrap_or(DEFAULT_RESPONSE_CACHE_SIZE),
         opportunistic_encryption: if config.opportunistic_encryption.unwrap_or(false) {
             OpportunisticEncryption::Enabled {
                 config: OpportunisticEncryptionConfig {

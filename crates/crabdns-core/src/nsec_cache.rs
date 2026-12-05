@@ -16,6 +16,7 @@ use crate::nsec3_cache::Nsec3Store;
 
 const NSEC_CACHE_CAPACITY: u64 = 4_096;
 const MAX_NSEC_TTL_SECS: u32 = 3_600;
+const MAX_ZONE_NSEC_ENTRIES: usize = 1_024;
 pub const NSEC_CACHE_UPSTREAM_LABEL: &str = "cache://rfc8198-nsec";
 
 #[derive(Debug, Clone)]
@@ -157,6 +158,10 @@ impl AggressiveNsecCache {
 
             let zone_key = signer.to_ascii().to_ascii_lowercase();
             let mut updated = self.by_zone.get(&zone_key).map_or_default(|m| (*m).clone());
+            updated.retain(|_, v| v.expires_at > now);
+            if updated.len() >= MAX_ZONE_NSEC_ENTRIES && !updated.contains_key(&owner) {
+                updated.pop_first();
+            }
             updated.insert(owner, entry);
             self.by_zone.insert(zone_key, Arc::new(updated));
             self.counters.ingested.fetch_add(1, Ordering::Relaxed);

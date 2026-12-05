@@ -93,3 +93,6 @@ strip = "symbols"
 inherits = "release"
 debug = "line-tables-only"
 strip = "none"
+
+[patch.crates-io]
+hickory-resolver = { path = "patches/hickory-resolver" }

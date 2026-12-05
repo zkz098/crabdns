@@ -168,6 +168,7 @@ pub(crate) struct RecursorReliabilityGuard {
     auto_v6_fallback: bool,
     consecutive_timeouts: AtomicU32,
     v6_suppressed_until_secs: AtomicU64,
+    v6_backoff_shift: AtomicU32,
     circuit_breaker_rejects: AtomicU64,
     concurrency_rejects: AtomicU64,
 }
@@ -196,6 +197,7 @@ impl RecursorReliabilityGuard {
             auto_v6_fallback,
             consecutive_timeouts: AtomicU32::new(0),
             v6_suppressed_until_secs: AtomicU64::new(0),
+            v6_backoff_shift: AtomicU32::new(0),
             circuit_breaker_rejects: AtomicU64::new(0),
             concurrency_rejects: AtomicU64::new(0),
         }
@@ -293,6 +295,9 @@ impl RecursorReliabilityGuard {
 
     pub(crate) fn record_success(&self, fqdn: &str) {
         self.consecutive_timeouts.store(0, Ordering::Relaxed);
+        if !self.is_v6_suppressed() {
+            self.v6_backoff_shift.store(0, Ordering::Relaxed);
+        }
         let key = zone_isolation_key(fqdn);
         self.zone_breakers.invalidate(&key);
     }
@@ -338,12 +343,25 @@ impl RecursorReliabilityGuard {
         if is_timeout && self.auto_v6_fallback && !self.is_v6_suppressed() {
             let global_timeouts = self.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
             if global_timeouts >= self.config.v6_timeout_threshold {
-                let until = now_unix_secs().saturating_add(self.config.v6_suppress_secs);
+                let shift = self
+                    .v6_backoff_shift
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                        Some((s + 1).min(4))
+                    })
+                    .unwrap_or(0)
+                    .min(4);
+                let suppress_secs = self
+                    .config
+                    .v6_suppress_secs
+                    .saturating_mul(1_u64 << shift)
+                    .min(3_600);
+                let until = now_unix_secs().saturating_add(suppress_secs);
                 self.v6_suppressed_until_secs
                     .store(until, Ordering::Relaxed);
                 self.consecutive_timeouts.store(0, Ordering::Relaxed);
                 tracing::warn!(
-                    suppress_secs = self.config.v6_suppress_secs,
+                    suppress_secs,
+                    backoff_shift = shift,
                     "recursive resolver hit consecutive timeouts; temporarily falling back to IPv4-only"
                 );
             }
@@ -590,5 +608,40 @@ mod tests {
         for _ in 0..3 {
             assert!(guard.acquire_permit(false).await.is_some());
         }
+    }
+
+    #[test]
+    fn test_v6_suppression_exponential_backoff() {
+        let cfg = GuardConfig {
+            v6_timeout_threshold: 2,
+            v6_suppress_secs: 60,
+            ..GuardConfig::default()
+        };
+        let guard = RecursorReliabilityGuard::with_config(true, cfg);
+
+        // First suppression -> 60s (shift 0).
+        guard.record_failure("a.example.", true);
+        guard.record_failure("b.example.", true);
+        assert!(guard.is_v6_suppressed());
+        let rem1 = guard.v6_suppress_remaining_secs();
+        assert!(rem1 > 0 && rem1 <= 60);
+        assert_eq!(guard.v6_backoff_shift.load(Ordering::Relaxed), 1);
+
+        // Success while suppressed must NOT reset backoff shift.
+        guard.record_success("ok.example.");
+        assert_eq!(guard.v6_backoff_shift.load(Ordering::Relaxed), 1);
+
+        // Simulate suppression window expiration -> second suppression doubles to 120s (shift 1).
+        guard.v6_suppressed_until_secs.store(0, Ordering::Relaxed);
+        guard.record_failure("c.example.", true);
+        guard.record_failure("d.example.", true);
+        let rem2 = guard.v6_suppress_remaining_secs();
+        assert!(rem2 > 60 && rem2 <= 120);
+        assert_eq!(guard.v6_backoff_shift.load(Ordering::Relaxed), 2);
+
+        // Success when NOT suppressed resets backoff shift to 0.
+        guard.v6_suppressed_until_secs.store(0, Ordering::Relaxed);
+        guard.record_success("ok.example.");
+        assert_eq!(guard.v6_backoff_shift.load(Ordering::Relaxed), 0);
     }
 }

@@ -33,6 +33,8 @@ clippy = true
 doc = false
 
 [hygiene]
+paths = ["crates"]
+ignore = ["target", "patches"]
 
 [manifest]
 

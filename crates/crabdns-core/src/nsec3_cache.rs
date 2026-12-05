@@ -11,6 +11,7 @@ use moka::sync::Cache;
 
 const MAX_NSEC3_ITERATIONS: u16 = 100;
 const MAX_NSEC3_TTL_SECS: u32 = 3_600;
+const MAX_ZONE_NSEC3_ENTRIES: usize = 1_024;
 const BASE32HEX_LOWER: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
 
 pub(crate) type Nsec3Match = (bool, Vec<(Record, Record, Instant)>);
@@ -102,7 +103,7 @@ impl Nsec3Store {
                 expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
             };
             let zone_key = signer.to_ascii().to_ascii_lowercase();
-            let chain = self.updated_chain(&zone_key, nsec3, owner_hash, entry);
+            let chain = self.updated_chain(&zone_key, nsec3, owner_hash, entry, now);
             self.by_zone.insert(zone_key, Arc::new(chain));
             count += 1;
         }
@@ -115,6 +116,7 @@ impl Nsec3Store {
         nsec3: &NSEC3,
         owner_hash: String,
         entry: CachedNsec3Entry,
+        now: Instant,
     ) -> ZoneNsec3Chain {
         if let Some(existing) = self.by_zone.get(zone_key)
             && existing.algorithm == nsec3.hash_algorithm()
@@ -122,6 +124,12 @@ impl Nsec3Store {
             && existing.salt == nsec3.salt()
         {
             let mut cloned = (*existing).clone();
+            cloned.entries.retain(|_, v| v.expires_at > now);
+            if cloned.entries.len() >= MAX_ZONE_NSEC3_ENTRIES
+                && !cloned.entries.contains_key(&owner_hash)
+            {
+                cloned.entries.pop_first();
+            }
             cloned.entries.insert(owner_hash, entry);
             return cloned;
         }
