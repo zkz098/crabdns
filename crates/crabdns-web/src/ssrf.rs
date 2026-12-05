@@ -90,7 +90,9 @@ pub fn build_subscription_http_client(allow_private: bool) -> reqwest::Client {
     });
 
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
         .user_agent("crabdns/0.1")
         .redirect(redirect_policy);
     if !allow_private {
@@ -247,6 +249,79 @@ pub(crate) fn github_mirror_url(raw_url: &str, mirror_prefix: &str) -> Option<St
     Some(format!("{prefix}{trimmed}"))
 }
 
+struct AttemptError {
+    message: String,
+    retryable: bool,
+    is_decode: bool,
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(source) = current {
+        let msg = source.to_string();
+        if parts.last().is_none_or(|prev| prev != &msg) {
+            parts.push(msg);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+async fn fetch_single_subscription_once<F>(
+    client: &reqwest::Client,
+    url: &str,
+    allow_private: bool,
+    timeout_override: Option<Duration>,
+    using_mirror: bool,
+    force_identity: bool,
+    on_progress: &mut F,
+) -> Result<String, AttemptError>
+where
+    F: FnMut(u64, Option<u64>, bool),
+{
+    verify_url_ssrf_policy(url, allow_private)
+        .await
+        .map_err(|message| AttemptError {
+            message,
+            retryable: false,
+            is_decode: false,
+        })?;
+
+    let mut req = client.get(url);
+    if let Some(t) = timeout_override {
+        req = req.timeout(t);
+    }
+    if force_identity {
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+    }
+
+    let resp = req.send().await.map_err(|e| AttemptError {
+        message: format!("Request failed: {}", format_error_chain(&e)),
+        retryable: !e.is_redirect() && !e.is_builder(),
+        is_decode: e.is_decode(),
+    })?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(AttemptError {
+            message: format!("HTTP {status}"),
+            retryable: status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
+            is_decode: false,
+        });
+    }
+
+    let total_bytes = resp.content_length().filter(|&v| v > 0);
+    on_progress(0, total_bytes, using_mirror);
+    let bytes =
+        read_response_bounded_internal(resp, MAX_SUBSCRIPTION_BYTES, |downloaded, total| {
+            on_progress(downloaded, total, using_mirror);
+        })
+        .await?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
 async fn fetch_single_subscription_attempt<F>(
     client: &reqwest::Client,
     url: &str,
@@ -258,31 +333,55 @@ async fn fetch_single_subscription_attempt<F>(
 where
     F: FnMut(u64, Option<u64>, bool),
 {
-    verify_url_ssrf_policy(url, allow_private).await?;
+    const MAX_ATTEMPTS: u8 = 3;
+    // Keep primary fast-fail when a mirror fallback is queued; retry fully otherwise.
+    let max_attempts = if timeout_override.is_some() {
+        1
+    } else {
+        MAX_ATTEMPTS
+    };
+    let mut force_identity = false;
+    let mut last_err = None;
 
-    let mut req = client.get(url);
-    if let Some(t) = timeout_override {
-        req = req.timeout(t);
-    }
-
-    let resp = req
-        .send()
+    for attempt in 1..=max_attempts {
+        if attempt > 1 {
+            let delay_ms = 500 * u64::from(attempt - 1);
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            on_progress(0, None, using_mirror);
+        }
+        match fetch_single_subscription_once(
+            client,
+            url,
+            allow_private,
+            timeout_override,
+            using_mirror,
+            force_identity,
+            on_progress,
+        )
         .await
-        .map_err(|e| format!("Request failed: {e}"))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                if !err.retryable || attempt == max_attempts {
+                    return Err(err.message);
+                }
+                if err.is_decode {
+                    force_identity = true;
+                }
+                tracing::info!(
+                    url = %url,
+                    attempt,
+                    max_attempts,
+                    force_identity,
+                    error = %err.message,
+                    "subscription fetch attempt failed, retrying"
+                );
+                last_err = Some(err.message);
+            }
+        }
     }
 
-    let total_bytes = resp.content_length().filter(|&v| v > 0);
-    on_progress(0, total_bytes, using_mirror);
-    let bytes =
-        read_response_bounded_with_progress(resp, MAX_SUBSCRIPTION_BYTES, |downloaded, total| {
-            on_progress(downloaded, total, using_mirror);
-        })
-        .await?;
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Err(last_err.unwrap_or_else(|| "Request failed".to_string()))
 }
 
 pub async fn fetch_subscription_text_with_policy(
@@ -380,10 +479,23 @@ pub(crate) async fn read_response_bounded(
 }
 
 pub(crate) async fn read_response_bounded_with_progress<F>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    read_response_bounded_internal(resp, max_bytes, on_progress)
+        .await
+        .map_err(|e| e.message)
+}
+
+async fn read_response_bounded_internal<F>(
     mut resp: reqwest::Response,
     max_bytes: usize,
     mut on_progress: F,
-) -> Result<Vec<u8>, String>
+) -> Result<Vec<u8>, AttemptError>
 where
     F: FnMut(u64, Option<u64>),
 {
@@ -391,7 +503,11 @@ where
     if let Some(len) = total_len
         && len > max_bytes as u64
     {
-        return Err("Subscription file exceeds 50 MB limit".to_string());
+        return Err(AttemptError {
+            message: "Subscription file exceeds 50 MB limit".to_string(),
+            retryable: false,
+            is_decode: false,
+        });
     }
 
     let mut out = Vec::with_capacity(
@@ -399,13 +515,17 @@ where
             .unwrap_or(0)
             .min(max_bytes),
     );
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("Failed to read response body: {e}"))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| AttemptError {
+        message: format!("Failed to read response body: {}", format_error_chain(&e)),
+        retryable: true,
+        is_decode: e.is_decode(),
+    })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("Subscription file exceeds 50 MB limit".to_string());
+            return Err(AttemptError {
+                message: "Subscription file exceeds 50 MB limit".to_string(),
+                retryable: false,
+                is_decode: false,
+            });
         }
         out.extend_from_slice(&chunk);
         on_progress(out.len() as u64, total_len);

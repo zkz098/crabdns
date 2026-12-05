@@ -232,3 +232,112 @@ async fn test_fetch_subscription_progress_callback_reports_bytes() {
     assert_eq!(last.1, Some(body.len() as u64));
     assert!(!last.2);
 }
+
+#[tokio::test]
+async fn test_fetch_subscription_retries_with_identity_on_decode_error() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let saw_identity = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let attempts_srv = Arc::clone(&attempts);
+    let saw_identity_srv = Arc::clone(&saw_identity);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let attempt = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0_u8; 2048];
+            let mut total = 0;
+            while total < req_buf.len() {
+                let Ok(n) = stream.read(&mut req_buf[total..]).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if req_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf[..total]).to_ascii_lowercase();
+            if attempt == 0 {
+                // Send invalid gzip payload to trigger reqwest Kind::Decode.
+                let body = b"not-valid-gzip-stream";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+            } else {
+                if req_text.contains("accept-encoding: identity") {
+                    saw_identity_srv.store(true, Ordering::SeqCst);
+                }
+                let body = b"||ads.example.com^\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(body).await;
+                let _ = stream.shutdown().await;
+                break;
+            }
+        }
+    });
+
+    let client = build_subscription_http_client(true);
+    let text = fetch_subscription_with_fallback_and_progress(
+        &client,
+        &format!("http://{addr}/filter.txt"),
+        true,
+        None,
+        |_, _, _| {},
+    )
+    .await
+    .expect("retry with identity should succeed");
+
+    assert_eq!(text, "||ads.example.com^\n");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        saw_identity.load(Ordering::SeqCst),
+        "second attempt should request Accept-Encoding: identity"
+    );
+}
+
+#[tokio::test]
+async fn test_fetch_subscription_error_includes_decode_source_chain() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0_u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            // Claim 100 bytes but close immediately after 5 bytes to trigger premature EOF.
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let client = build_subscription_http_client(true);
+    let err = fetch_subscription_with_fallback_and_progress(
+        &client,
+        &format!("http://{addr}/truncated.txt"),
+        true,
+        None,
+        |_, _, _| {},
+    )
+    .await
+    .expect_err("truncated body must fail after retries");
+
+    assert!(
+        err.starts_with("Failed to read response body: error decoding response body: "),
+        "expected chained error cause, got: {err}"
+    );
+}
