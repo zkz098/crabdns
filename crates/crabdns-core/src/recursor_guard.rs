@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use foldhash::fast::RandomState;
 use hickory_proto::dnssec::TrustAnchors;
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::runtime::{RuntimeProvider, TokioRuntimeProvider};
 use hickory_resolver::recursor::{DnssecConfig, DnssecPolicy, Recursor};
 use moka::sync::Cache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -13,18 +13,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::{RecursiveConfig, build_recursor_options, build_root_hints};
 use crate::error::{CoreError, Result};
 
-pub(super) struct RecursorPair {
-    pub(super) validating: Option<Recursor<TokioRuntimeProvider>>,
-    non_validating: Recursor<TokioRuntimeProvider>,
+pub(super) struct RecursorPair<P: RuntimeProvider = TokioRuntimeProvider> {
+    pub(super) validating: Option<Recursor<P>>,
+    non_validating: Recursor<P>,
 }
 
-impl RecursorPair {
-    pub(super) fn build(
+impl<P: RuntimeProvider> RecursorPair<P> {
+    pub(super) fn build_with_provider(
         config: &RecursiveConfig,
         use_v4: bool,
         use_v6: bool,
         trust_anchors: Option<Arc<TrustAnchors>>,
         oe_state_path: Option<&PathBuf>,
+        provider: P,
     ) -> Result<Self> {
         let roots = build_root_hints(config, use_v4, use_v6)?;
         let options = build_recursor_options(config, use_v4, use_v6, oe_state_path)?;
@@ -36,7 +37,7 @@ impl RecursorPair {
                 DnssecPolicy::ValidateWithStaticKey(dnssec_cfg),
                 None,
                 options.clone(),
-                TokioRuntimeProvider::default(),
+                provider.clone(),
             )
             .map_err(|e| {
                 CoreError::Upstream(format!("failed to initialize validating recursor: {e}"))
@@ -50,23 +51,17 @@ impl RecursorPair {
         } else {
             DnssecPolicy::SecurityUnaware
         };
-        let non_validating = Recursor::new(
-            &roots,
-            non_validating_policy,
-            None,
-            options,
-            TokioRuntimeProvider::default(),
-        )
-        .map_err(|e| {
-            CoreError::Upstream(format!("failed to initialize recursive resolver: {e}"))
-        })?;
+        let non_validating = Recursor::new(&roots, non_validating_policy, None, options, provider)
+            .map_err(|e| {
+                CoreError::Upstream(format!("failed to initialize recursive resolver: {e}"))
+            })?;
         Ok(Self {
             validating,
             non_validating,
         })
     }
 
-    pub(super) fn select(&self, skip_validation: bool) -> &Recursor<TokioRuntimeProvider> {
+    pub(super) fn select(&self, skip_validation: bool) -> &Recursor<P> {
         match (&self.validating, skip_validation) {
             (Some(v), false) => v,
             _ => &self.non_validating,

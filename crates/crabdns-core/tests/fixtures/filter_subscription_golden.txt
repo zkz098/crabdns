@@ -1,0 +1,38 @@
+﻿! Title: CrabDNS Golden Filter Fixture (AdGuard + Hosts + Dnsmasq + Modifiers)
+! Description: Mixed real-world subscription lines with BOM, CRLF, comments, punycode, and malformed lines
+# Standard hosts file entries with inline comments
+127.0.0.1 localhost # loopback
+::1 localhost
+0.0.0.0 telemetry.vendor.example # inline comment
+0.0.0.0 metrics.vendor.example	# tab-separated comment
+127.0.0.1 pixel.adnetwork.example
+
+# Dnsmasq style
+address=/doubleclick-like.example/
+server=/blocked-dnsmasq.example/
+
+# AdGuard domain rules & exceptions
+||tracker.cdn.example^
+||sub.tracker.cdn.example^$important
+@@||safe.tracker.cdn.example^
+@@||sub.tracker.cdn.example^
+
+# Punycode / IDN domain
+||xn--bcher-kva.example^
+
+# Modifiers: dnstype, client, denyallow, dnsrewrite
+||ipv6only.example^$dnstype=AAAA
+||portal.internal.example^$dnsrewrite=10.20.30.40
+||portal.internal.example^$dnsrewrite=fd00:10::40
+||cdn.shop.example^$denyallow=assets.cdn.shop.example|img.cdn.shop.example
+||kids-block.example^$client=192.168.50.0/24|'tablet'
+
+# Regex rule
+/^beacon-[0-9]+\.analytics\.example$/
+
+# Malformed / empty / unsupported lines (must be safely ignored without panicking)
+
+   
+[Adblock Plus 2.0]
+||invalid..domain..example^
+||bad-modifier.example^$unknown_mod=123

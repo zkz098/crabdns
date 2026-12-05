@@ -48,12 +48,50 @@ pub async fn fetch_and_store_root_zone_with_bootstrap(
     fetch_and_store_root_zone_with_progress(url, cache_path, bootstrap_dns, |_| {}).await
 }
 
+/// Fetches the root zone over HTTPS using `bootstrap_dns`, validating signatures
+/// against `trust_anchors` (or the default IANA root trust anchors when `None`).
+pub async fn fetch_and_store_root_zone_with_anchors(
+    url: &str,
+    cache_path: &Path,
+    bootstrap_dns: &[String],
+    trust_anchors: Option<&TrustAnchors>,
+) -> Result<Arc<LocalRootZone>> {
+    fetch_and_store_root_zone_with_progress_and_anchors(
+        url,
+        cache_path,
+        bootstrap_dns,
+        trust_anchors,
+        |_| {},
+    )
+    .await
+}
+
 /// Fetches the root zone over HTTPS using `bootstrap_dns`, reporting download
 /// progress via `on_progress`, validates it, and atomically writes `cache_path`.
 pub async fn fetch_and_store_root_zone_with_progress<F>(
     url: &str,
     cache_path: &Path,
     bootstrap_dns: &[String],
+    on_progress: F,
+) -> Result<Arc<LocalRootZone>>
+where
+    F: FnMut(RootZoneDownloadProgress),
+{
+    fetch_and_store_root_zone_with_progress_and_anchors(
+        url,
+        cache_path,
+        bootstrap_dns,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+async fn fetch_and_store_root_zone_with_progress_and_anchors<F>(
+    url: &str,
+    cache_path: &Path,
+    bootstrap_dns: &[String],
+    trust_anchors: Option<&TrustAnchors>,
     mut on_progress: F,
 ) -> Result<Arc<LocalRootZone>>
 where
@@ -68,7 +106,8 @@ where
                 .to_string(),
         ));
     }
-    parsed.verify_signatures(&TrustAnchors::default(), false)?;
+    let default_anchors = TrustAnchors::default();
+    parsed.verify_signatures(trust_anchors.unwrap_or(&default_anchors), false)?;
     atomic_write_root_zone(cache_path, &body);
     Ok(parsed)
 }
@@ -130,17 +169,28 @@ pub async fn fetch_and_store_root_zone_axfr(
                     last_err = Some(err);
                     continue;
                 }
-                let mut text = String::with_capacity(records.len() * 80);
-                for rec in &records {
-                    let _ = writeln!(text, "{rec}");
-                }
-                atomic_write_root_zone(cache_path, &text);
+                write_axfr_records_to_cache(cache_path, &records);
                 return Ok(Arc::new(zone));
             }
             Err(err) => last_err = Some(err),
         }
     }
     Err(last_err.unwrap_or_else(|| CoreError::Upstream("all AXFR root servers failed".to_string())))
+}
+
+fn write_axfr_records_to_cache(cache_path: &Path, records: &[Record]) {
+    let mut text = String::with_capacity(records.len() * 80);
+    let mut wrote_root_soa = false;
+    for rec in records {
+        if rec.name.is_root() && rec.record_type() == RecordType::SOA {
+            if wrote_root_soa {
+                continue;
+            }
+            wrote_root_soa = true;
+        }
+        let _ = writeln!(text, "{rec}");
+    }
+    atomic_write_root_zone(cache_path, &text);
 }
 
 fn atomic_write_root_zone(cache_path: &Path, body: &str) {

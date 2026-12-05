@@ -5,8 +5,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use crabdns_core::{
     Config, DEFAULT_ROOT_ZONE_URL, DnsPipeline, fetch_and_store_root_zone_axfr,
-    fetch_and_store_root_zone_with_bootstrap, load_root_zone_from_path_verified,
-    parse_trust_anchors,
+    fetch_and_store_root_zone_with_anchors, load_root_zone_from_path_verified, parse_trust_anchors,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -173,11 +172,23 @@ async fn sync_network_root_zone(
                 "RFC 8806 AXFR root zone sync failed; falling back to HTTPS"
             );
             let url = resolve_root_zone_url(cfg);
-            fetch_and_store_root_zone_with_bootstrap(&url, &cache_path, &cfg.bootstrap_dns).await
+            fetch_and_store_root_zone_with_anchors(
+                &url,
+                &cache_path,
+                &cfg.bootstrap_dns,
+                trust_anchors.as_ref(),
+            )
+            .await
         }
         None => {
             let url = resolve_root_zone_url(cfg);
-            fetch_and_store_root_zone_with_bootstrap(&url, &cache_path, &cfg.bootstrap_dns).await
+            fetch_and_store_root_zone_with_anchors(
+                &url,
+                &cache_path,
+                &cfg.bootstrap_dns,
+                trust_anchors.as_ref(),
+            )
+            .await
         }
     };
 

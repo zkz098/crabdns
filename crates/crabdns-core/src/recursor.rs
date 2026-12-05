@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hickory_proto::dnssec::{Proof, TrustAnchors};
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{RData, Record};
+use hickory_resolver::net::runtime::{RuntimeProvider, TokioRuntimeProvider};
 use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::recursor::RecursorError;
 
@@ -138,9 +139,9 @@ use guard::{GuardConfig, RecursorPair, RecursorReliabilityGuard};
 
 /// Built-in iterative DNS resolver powered by `hickory_resolver::recursor::Recursor`.
 #[allow(clippy::struct_excessive_bools)]
-pub struct BuiltinRecursor {
-    primary: RecursorPair,
-    v4_fallback: Option<RecursorPair>,
+pub struct BuiltinRecursor<P: RuntimeProvider = TokioRuntimeProvider> {
+    primary: RecursorPair<P>,
+    v4_fallback: Option<RecursorPair<P>>,
     timeout: Duration,
     dnssec_validate: bool,
     ipv6_active: bool,
@@ -152,7 +153,7 @@ pub struct BuiltinRecursor {
     guard: RecursorReliabilityGuard,
 }
 
-impl BuiltinRecursor {
+impl BuiltinRecursor<TokioRuntimeProvider> {
     /// Builds a [`BuiltinRecursor`] from [`RecursiveConfig`] and per-query timeout.
     pub fn new(config: &RecursiveConfig, timeout_ms: u64) -> Result<Self> {
         Self::new_with_dnssec(config, timeout_ms, None, Arc::new(NtaList::default()), None)
@@ -203,13 +204,48 @@ impl BuiltinRecursor {
         ntas: Arc<NtaList>,
         oe_state_path: Option<&PathBuf>,
     ) -> Result<Self> {
+        Self::new_with_runtime(
+            config,
+            timeout_ms,
+            trust_anchors,
+            ntas,
+            oe_state_path,
+            TokioRuntimeProvider::default(),
+        )
+    }
+}
+
+impl<P: RuntimeProvider> BuiltinRecursor<P> {
+    /// Builds a [`BuiltinRecursor`] using a custom `hickory_resolver` [`RuntimeProvider`].
+    pub(crate) fn new_with_runtime(
+        config: &RecursiveConfig,
+        timeout_ms: u64,
+        trust_anchors: Option<Arc<TrustAnchors>>,
+        ntas: Arc<NtaList>,
+        oe_state_path: Option<&PathBuf>,
+        provider: P,
+    ) -> Result<Self> {
         let ip_mode = config.ipv6_mode.unwrap_or(RecursiveIpMode::Auto);
         let (use_v4, use_v6) = resolve_ip_family_flags(ip_mode);
-        let primary =
-            RecursorPair::build(config, use_v4, use_v6, trust_anchors.clone(), oe_state_path)?;
+        let primary = RecursorPair::build_with_provider(
+            config,
+            use_v4,
+            use_v6,
+            trust_anchors.clone(),
+            oe_state_path,
+            provider.clone(),
+        )?;
         let auto_v6_fallback = ip_mode == RecursiveIpMode::Auto && use_v6;
         let v4_fallback = if auto_v6_fallback {
-            RecursorPair::build(config, true, false, trust_anchors, oe_state_path).ok()
+            RecursorPair::build_with_provider(
+                config,
+                true,
+                false,
+                trust_anchors,
+                oe_state_path,
+                provider,
+            )
+            .ok()
         } else {
             None
         };
