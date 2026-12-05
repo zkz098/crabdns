@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::NaiveDateTime;
-use hickory_proto::dnssec::Algorithm;
-use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC, RRSIG, SigInput};
+use hickory_proto::dnssec::rdata::{DNSKEY, DNSSECRData, NSEC, RRSIG, SigInput};
+use hickory_proto::dnssec::{Algorithm, PublicKeyBuf, TrustAnchors};
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::{Name, RData, Record, RecordType, SerialNumber};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, SerialNumber};
 use hickory_proto::serialize::txt::{Parser, parse_ttl};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::dnssec_nsec::{extract_dnskeys, verify_any_rrsig};
 use crate::edns::has_dnssec_ok;
 use crate::error::{CoreError, Result};
 
@@ -79,10 +80,13 @@ impl LocalRootZone {
     pub fn from_zone_text(zone_text: &str) -> Result<Self> {
         let mut filtered = String::with_capacity(zone_text.len());
         let mut nsec_by_owner: BTreeMap<Name, (NSEC, Record, Option<Record>)> = BTreeMap::new();
+        let mut parsed_dnskeys: Vec<(Name, Record)> = Vec::new();
         let mut parsed_rrsigs: Vec<(Name, Record)> = Vec::new();
         for line in zone_text.lines() {
             if let Some((owner, nsec, rec)) = try_parse_nsec_line(line) {
                 nsec_by_owner.insert(owner, (nsec, rec, None));
+            } else if let Some((owner, rec)) = try_parse_dnskey_line(line) {
+                parsed_dnskeys.push((owner, rec));
             } else if let Some((owner, rec)) = try_parse_rrsig_line(line) {
                 parsed_rrsigs.push((owner, rec));
             } else if !is_ignored_zone_line(line) {
@@ -97,6 +101,9 @@ impl LocalRootZone {
 
         let mut acc = RootZoneAccumulator::default();
         acc.collect_records(records_map);
+        for (owner, rec) in &parsed_dnskeys {
+            acc.ingest_record(owner, owner.is_root(), rec);
+        }
         for (owner, rec) in &parsed_rrsigs {
             acc.ingest_record(owner, owner.is_root(), rec);
         }
@@ -132,6 +139,122 @@ impl LocalRootZone {
             loaded_at: Instant::now(),
             expire_after: Duration::from_secs(expire_secs),
         })
+    }
+
+    /// Builds a [`LocalRootZone`] directly from parsed DNS records (e.g. from AXFR).
+    pub fn from_records(records: &[Record]) -> Result<Self> {
+        let mut acc = RootZoneAccumulator::default();
+        let mut nsec_by_owner: BTreeMap<Name, (NSEC, Record, Option<Record>)> = BTreeMap::new();
+        for rec in records {
+            let mut owner = rec.name.clone();
+            owner.set_fqdn(true);
+            if let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &rec.data {
+                nsec_by_owner.insert(owner, (nsec.clone(), rec.clone(), None));
+            } else {
+                acc.ingest_record(&owner, owner.is_root(), rec);
+            }
+        }
+        if acc.root_ns.is_empty() && acc.known_tlds.is_empty() {
+            return Err(CoreError::Config(
+                "AXFR root zone contains no root NS or TLD delegations".to_string(),
+            ));
+        }
+        acc.attach_ds_rrsigs();
+        let nsecs = acc.build_sorted_nsecs(nsec_by_owner);
+        let expire_secs = acc
+            .root_soa
+            .as_ref()
+            .and_then(|rec| match &rec.data {
+                RData::SOA(soa) => u64::try_from(soa.expire).ok(),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_ROOT_EXPIRE_SECS)
+            .clamp(MIN_ROOT_EXPIRE_SECS, MAX_ROOT_EXPIRE_SECS);
+
+        Ok(Self {
+            root_soa: acc.root_soa,
+            root_ns: acc.root_ns,
+            root_dnskey: acc.root_dnskey,
+            root_rrsigs: acc.root_rrsigs,
+            tld_ds: acc.tld_ds,
+            known_tlds: acc.known_tlds,
+            nsecs,
+            counters: LocalRootCounters::default(),
+            loaded_at: Instant::now(),
+            expire_after: Duration::from_secs(expire_secs),
+        })
+    }
+
+    /// Cryptographically verifies the root zone's `DNSKEY` and `SOA` `RRSIG`s against
+    /// `trust_anchors` (and checks signature validity window against current wall-clock time).
+    ///
+    /// When `require_dnssec` is `false` and the zone contains no `DNSKEY` records (e.g.
+    /// synthetic test zones or unsigned private roots), only `SOA` presence is enforced;
+    /// if `DNSKEY` records are present, full signature verification always runs.
+    pub fn verify_signatures(
+        &self,
+        trust_anchors: &TrustAnchors,
+        require_dnssec: bool,
+    ) -> Result<()> {
+        let Some(ref soa_rec) = self.root_soa else {
+            return Err(CoreError::Config(
+                "root zone integrity check failed: missing root SOA".to_string(),
+            ));
+        };
+        if self.root_dnskey.is_empty() {
+            if require_dnssec {
+                return Err(CoreError::Config(
+                    "root zone integrity check failed: missing root DNSKEY".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        let root_name = Name::root();
+        let keys = extract_dnskeys(&self.root_dnskey, &root_name);
+        let trusted_ksks: Vec<DNSKEY> = keys
+            .iter()
+            .filter(|k| !k.revoke() && trust_anchors.contains(k.public_key()))
+            .cloned()
+            .collect();
+        if trusted_ksks.is_empty() {
+            return Err(CoreError::Config(
+                "root zone integrity check failed: no root DNSKEY matches trust anchor".to_string(),
+            ));
+        }
+        let now_secs = u32::try_from(
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        )
+        .unwrap_or(u32::MAX);
+        let key_refs: Vec<&Record> = self.root_dnskey.iter().collect();
+        if !verify_any_rrsig(
+            &root_name,
+            DNSClass::IN,
+            &self.root_rrsigs,
+            &key_refs,
+            &trusted_ksks,
+            now_secs,
+        ) {
+            return Err(CoreError::Config(
+                "root zone integrity check failed: root DNSKEY RRSIG verification failed"
+                    .to_string(),
+            ));
+        }
+        let soa_refs = [soa_rec];
+        if !verify_any_rrsig(
+            &root_name,
+            DNSClass::IN,
+            &self.root_rrsigs,
+            &soa_refs,
+            &keys,
+            now_secs,
+        ) {
+            return Err(CoreError::Config(
+                "root zone integrity check failed: root SOA RRSIG verification failed".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Loads a root zone from disk, rejecting files older than the zone's SOA `expire`.
@@ -500,6 +623,36 @@ fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn try_parse_dnskey_line(line: &str) -> Option<(Name, Record)> {
+    let (owner, ttl, rtype_str, mut parts) = split_zone_line_header(line)?;
+    if !rtype_str.eq_ignore_ascii_case("DNSKEY") {
+        return None;
+    }
+    let flags = parts.next()?.parse::<u16>().ok()?;
+    let protocol = parts.next()?.parse::<u8>().ok()?;
+    if protocol != 3 {
+        return None;
+    }
+    let alg_num = parts.next()?.parse::<u8>().ok()?;
+    let algorithm = Algorithm::from_u8(alg_num);
+    let key_b64: String = parts.collect();
+    if key_b64.is_empty() {
+        return None;
+    }
+    let key_bytes = decode_base64_std(&key_b64)?;
+    let pub_key = PublicKeyBuf::new(key_bytes, algorithm);
+    let zone_key = (flags & 0x0100) != 0;
+    let revoke = (flags & 0x0080) != 0;
+    let secure_entry_point = (flags & 0x0001) != 0;
+    let dnskey = DNSKEY::new(zone_key, secure_entry_point, revoke, pub_key);
+    let rec = Record::from_rdata(
+        owner.clone(),
+        ttl,
+        RData::DNSSEC(DNSSECRData::DNSKEY(dnskey)),
+    );
+    Some((owner, rec))
+}
+
 fn try_parse_rrsig_line(line: &str) -> Option<(Name, Record)> {
     let (owner, ttl, rtype_str, mut parts) = split_zone_line_header(line)?;
     if !rtype_str.eq_ignore_ascii_case("RRSIG") {
@@ -572,112 +725,11 @@ fn add_matching_rrsigs(resp: &mut Message, rrsigs: &[Record], covered: RecordTyp
 #[path = "local_root_fetch.rs"]
 mod fetch;
 pub use fetch::{
-    RootZoneDownloadProgress, fetch_and_store_root_zone, fetch_and_store_root_zone_with_bootstrap,
-    fetch_and_store_root_zone_with_progress,
+    RootZoneDownloadProgress, fetch_and_store_root_zone, fetch_and_store_root_zone_axfr,
+    fetch_and_store_root_zone_with_bootstrap, fetch_and_store_root_zone_with_progress,
+    load_root_zone_from_path_verified,
 };
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use hickory_proto::op::Query;
-    use std::str::FromStr;
-
-    const SAMPLE_ROOT_ZONE: &str = "\
-. 86400 IN SOA a.root-servers.net. nstld.verisign-grs.com. 2026120200 1800 900 604800 86400
-. 86400 IN NS a.root-servers.net.
-. 86400 IN NSEC com. NS SOA RRSIG NSEC DNSKEY
-com. 172800 IN NS a.gtld-servers.net.
-com. 86400 IN DS 19718 13 2 8ACBB0CD28F41250A80A491389424D341522D946B0DA0C0291F2D3D771D7805A
-com. 86400 IN NSEC org. NS DS RRSIG NSEC
-org. 172800 IN NS a0.org.afilias-nst.info.
-org. 86400 IN NSEC . NS DS RRSIG NSEC
-";
-
-    #[test]
-    fn test_local_root_zone_apex_ds_and_aggressive_nxdomain() {
-        let root = LocalRootZone::from_zone_text(SAMPLE_ROOT_ZONE).unwrap();
-
-        // 1. Root apex NS query
-        let mut apex_req = Message::new(1, MessageType::Query, OpCode::Query);
-        apex_req.add_query(Query::query(Name::root(), RecordType::NS));
-        let apex_resp = Message::from_vec(&root.try_answer(&apex_req).unwrap()).unwrap();
-        assert_eq!(apex_resp.response_code, ResponseCode::NoError);
-        assert_eq!(apex_resp.answers.len(), 1);
-
-        // 2. TLD DS query
-        let mut ds_req = Message::new(2, MessageType::Query, OpCode::Query);
-        ds_req.add_query(Query::query(
-            Name::from_str("com.").unwrap(),
-            RecordType::DS,
-        ));
-        let ds_resp = Message::from_vec(&root.try_answer(&ds_req).unwrap()).unwrap();
-        assert_eq!(ds_resp.response_code, ResponseCode::NoError);
-        assert_eq!(ds_resp.answers.len(), 1);
-        assert_eq!(ds_resp.answers[0].record_type(), RecordType::DS);
-
-        // 3. Non-existent TLD between `com.` and `org.` -> NXDOMAIN via NSEC
-        let mut nx_req = Message::new(3, MessageType::Query, OpCode::Query);
-        nx_req.add_query(Query::query(
-            Name::from_str("foo.invalidtld.").unwrap(),
-            RecordType::A,
-        ));
-        let nx_resp = Message::from_vec(&root.try_answer(&nx_req).unwrap()).unwrap();
-        assert_eq!(nx_resp.response_code, ResponseCode::NXDomain);
-        assert!(nx_resp.metadata.authentic_data);
-
-        // 4. Existing TLD subdomain -> None (needs normal recursion)
-        let mut req_com = Message::new(4, MessageType::Query, OpCode::Query);
-        req_com.add_query(Query::query(
-            Name::from_str("example.com.").unwrap(),
-            RecordType::A,
-        ));
-        assert!(root.try_answer(&req_com).is_none());
-
-        let stats = root.stats();
-        assert_eq!(stats.apex_hits, 1);
-        assert_eq!(stats.ds_hits, 1);
-        assert_eq!(stats.nsec_nxdomain_hits, 1);
-        assert_eq!(stats.tld_count, 2);
-    }
-
-    #[test]
-    fn test_local_root_zone_parses_rrsig_and_skips_zonemd() {
-        let zone_with_rrsig = "\
-. 86400 IN SOA a.root-servers.net. nstld.verisign-grs.com. 2026120200 1800 900 604800 86400
-. 86400 IN RRSIG SOA 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
-. 518400 IN NS a.root-servers.net.
-. 518400 IN RRSIG NS 8 0 518400 20261215050000 20261202040000 8763 . AQIDBA==
-. 86400 IN ZONEMD 2026120200 1 241 AABBCCDDEEFF
-. 86400 IN RRSIG ZONEMD 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
-. 86400 IN NSEC com. NS SOA RRSIG NSEC DNSKEY ZONEMD
-. 86400 IN RRSIG NSEC 8 0 86400 20261215050000 20261202040000 8763 . AQIDBA==
-com. 172800 IN NS a.gtld-servers.net.
-com. 86400 IN DS 19718 13 2 8ACBB0CD28F41250A80A491389424D341522D946B0DA0C0291F2D3D771D7805A
-com. 86400 IN RRSIG DS 8 1 86400 20261215050000 20261202040000 8763 . AQIDBA==
-com. 86400 IN NSEC org. NS DS RRSIG NSEC
-com. 86400 IN RRSIG NSEC 8 1 86400 20261215050000 20261202040000 8763 . AQIDBA==
-org. 172800 IN NS a0.org.afilias-nst.info.
-org. 86400 IN NSEC . NS DS RRSIG NSEC
-";
-        let root = LocalRootZone::from_zone_text(zone_with_rrsig).unwrap();
-
-        let mut ds_req = Message::new(10, MessageType::Query, OpCode::Query);
-        ds_req.add_query(Query::query(
-            Name::from_str("com.").unwrap(),
-            RecordType::DS,
-        ));
-        let mut edns = hickory_proto::op::Edns::new();
-        edns.set_dnssec_ok(true);
-        ds_req.set_edns(edns);
-
-        let ds_resp = Message::from_vec(&root.try_answer(&ds_req).unwrap()).unwrap();
-        assert_eq!(ds_resp.response_code, ResponseCode::NoError);
-        assert_eq!(ds_resp.answers.len(), 2);
-        assert!(
-            ds_resp
-                .answers
-                .iter()
-                .any(|r| r.record_type() == RecordType::RRSIG)
-        );
-    }
-}
+#[path = "local_root_tests.rs"]
+mod tests;

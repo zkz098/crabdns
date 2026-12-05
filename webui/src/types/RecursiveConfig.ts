@@ -69,4 +69,52 @@ aggressive_nsec?: boolean,
 /**
  * Custom URL for fetching the RFC 8806 root zone file (defaults to `InterNIC` `root.zone`).
  */
-root_zone_url?: string, };
+root_zone_url?: string, 
+/**
+ * Optional local file path for loading the RFC 8806 root zone (useful for offline environments).
+ */
+root_zone_path?: string, 
+/**
+ * Optional DNS AXFR server addresses (e.g. `lax.xfr.dns.icann.org:53`) for RFC 8806 root zone sync.
+ */
+root_zone_xfr_servers?: Array<string>, 
+/**
+ * Disable outbound network sync for RFC 8806 root zone and only use local/cached files.
+ */
+root_zone_offline?: boolean, 
+/**
+ * Maximum concurrent in-flight recursive queries (default: 128, range: 16..=4096).
+ */
+max_inflight?: number, 
+/**
+ * Maximum wait time in milliseconds to acquire a recursive concurrency permit (default: 500).
+ */
+permit_wait_ms?: number | null, 
+/**
+ * Consecutive zone failures before opening the zone circuit breaker (default: 3).
+ */
+zone_failure_threshold?: number, 
+/**
+ * Duration in seconds a tripped zone circuit breaker stays open (default: 30).
+ */
+zone_open_secs?: number | null, 
+/**
+ * Consecutive global timeouts before suppressing IPv6 in `Auto` mode (default: 3).
+ */
+v6_timeout_threshold?: number, 
+/**
+ * Duration in seconds to suppress IPv6 after consecutive timeouts (default: 300).
+ */
+v6_suppress_secs?: number | null, 
+/**
+ * Fall back to configured encrypted/relay upstreams if recursive resolution fails due to network/timeout.
+ */
+relay_fallback_on_failure?: boolean, 
+/**
+ * Enable background startup warm-up of root and common TLD delegations (default: true).
+ */
+warmup_enabled?: boolean, 
+/**
+ * Additional domains to warm up on recursive startup/reload.
+ */
+warmup_domains?: Array<string>, };

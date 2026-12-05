@@ -1,11 +1,22 @@
+use std::fmt::Write as _;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use hickory_proto::dnssec::TrustAnchors;
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, Record, RecordType};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
 use crate::local_root::{DEFAULT_ROOT_ZONE_URL, FALLBACK_ROOT_ZONE_URLS, LocalRootZone};
+use crate::upstream::next_tx_id;
+
+const MAX_ROOT_ZONE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Progress snapshot for downloading the RFC 8806 root zone file.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
@@ -57,14 +68,223 @@ where
                 .to_string(),
         ));
     }
+    parsed.verify_signatures(&TrustAnchors::default(), false)?;
+    atomic_write_root_zone(cache_path, &body);
+    Ok(parsed)
+}
+
+/// Loads a root zone from a local file path, optionally checking SOA expiration and
+/// verifying DNSSEC `DNSKEY`/`SOA` signatures against `trust_anchors`.
+pub fn load_root_zone_from_path_verified(
+    path: &Path,
+    trust_anchors: Option<&TrustAnchors>,
+    check_expiry: bool,
+    require_dnssec: bool,
+) -> Result<Arc<LocalRootZone>> {
+    let zone = if check_expiry {
+        LocalRootZone::load_from_file(path)?
+    } else {
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            CoreError::Config(format!("failed to read root zone {}: {e}", path.display()))
+        })?;
+        LocalRootZone::from_zone_text(&content)?
+    };
+    let default_anchors = TrustAnchors::default();
+    let anchors = trust_anchors.unwrap_or(&default_anchors);
+    zone.verify_signatures(anchors, require_dnssec)?;
+    Ok(Arc::new(zone))
+}
+
+/// Fetches the RFC 8806 root zone via DNS AXFR over TCP (port 53) from the first
+/// reachable server in `servers`, verifies its DNSSEC signatures, and stores it to `cache_path`.
+pub async fn fetch_and_store_root_zone_axfr(
+    servers: &[String],
+    cache_path: &Path,
+    bootstrap_dns: &[String],
+    trust_anchors: Option<&TrustAnchors>,
+) -> Result<Arc<LocalRootZone>> {
+    if servers.is_empty() {
+        return Err(CoreError::Config(
+            "root_zone_xfr_servers is empty".to_string(),
+        ));
+    }
+    let default_anchors = TrustAnchors::default();
+    let anchors = trust_anchors.unwrap_or(&default_anchors);
+
+    let mut last_err = None;
+    for raw_server in servers {
+        let trimmed = raw_server.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match axfr_single_server(trimmed, bootstrap_dns).await {
+            Ok(records) => {
+                let zone = LocalRootZone::from_records(&records)?;
+                if zone.root_soa.is_none() || zone.known_tlds.len() < 100 {
+                    last_err = Some(CoreError::Config(format!(
+                        "AXFR from {trimmed} returned incomplete root zone"
+                    )));
+                    continue;
+                }
+                if let Err(err) = zone.verify_signatures(anchors, false) {
+                    last_err = Some(err);
+                    continue;
+                }
+                let mut text = String::with_capacity(records.len() * 80);
+                for rec in &records {
+                    let _ = writeln!(text, "{rec}");
+                }
+                atomic_write_root_zone(cache_path, &text);
+                return Ok(Arc::new(zone));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Upstream("all AXFR root servers failed".to_string())))
+}
+
+fn atomic_write_root_zone(cache_path: &Path, body: &str) {
     if let Some(parent) = cache_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = cache_path.with_extension("zone.tmp");
-    if std::fs::write(&tmp, &body).is_ok() {
+    if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, cache_path);
     }
-    Ok(parsed)
+}
+
+async fn resolve_xfr_addrs(server: &str, bootstrap_dns: &[String]) -> Result<Vec<SocketAddr>> {
+    if let Ok(addr) = server.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, 53)]);
+    }
+    let (host, port) = if let Some((h, p)) = server.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(port_num) = p.parse::<u16>()
+    {
+        (h.to_string(), port_num)
+    } else {
+        (server.trim_matches(['[', ']']).to_string(), 53)
+    };
+
+    if !bootstrap_dns.is_empty()
+        && let Ok(resolver) =
+            crate::upstream::BootstrapResolver::new(bootstrap_dns, Duration::from_secs(5))
+        && let Ok(addrs) = resolver.resolve_socket_addrs(&host, port).await
+        && !addrs.is_empty()
+    {
+        return Ok(addrs);
+    }
+
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| CoreError::Upstream(format!("failed to resolve AXFR host '{server}': {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(CoreError::Upstream(format!(
+            "no addresses resolved for AXFR host '{server}'"
+        )));
+    }
+    Ok(resolved)
+}
+
+async fn axfr_single_server(server: &str, bootstrap_dns: &[String]) -> Result<Vec<Record>> {
+    let addrs = resolve_xfr_addrs(server, bootstrap_dns).await?;
+    let mut stream = None;
+    let mut last_err = None;
+    for addr in addrs {
+        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                stream = Some(s);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(e.to_string()),
+            Err(_) => last_err = Some("TCP connect timeout".to_string()),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        CoreError::Upstream(format!(
+            "failed to connect to AXFR server '{server}': {}",
+            last_err.unwrap_or_default()
+        ))
+    })?;
+
+    let tx_id = next_tx_id();
+    let mut query = Message::new(tx_id, MessageType::Query, OpCode::Query);
+    query.add_query(Query::query(Name::root(), RecordType::AXFR));
+    let wire = query
+        .to_vec()
+        .map_err(|e| CoreError::Protocol(format!("failed to encode AXFR query: {e}")))?;
+    let len_prefix = u16::try_from(wire.len())
+        .map_err(|_| CoreError::Protocol("AXFR query exceeds u16 length".to_string()))?;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stream.write_all(&len_prefix.to_be_bytes()).await?;
+        stream.write_all(&wire).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| CoreError::Upstream(format!("AXFR write timeout to '{server}'")))?
+    .map_err(|e| CoreError::Upstream(format!("AXFR write failed to '{server}': {e}")))?;
+
+    let mut records = Vec::with_capacity(16_384);
+    let mut soa_count: usize = 0;
+    let mut total_bytes: usize = 0;
+    let transfer_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+
+    loop {
+        let mut len_buf = [0_u8; 2];
+        tokio::time::timeout_at(transfer_deadline, stream.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| CoreError::Upstream(format!("AXFR read timeout from '{server}'")))?
+            .map_err(|e| CoreError::Upstream(format!("AXFR read failed from '{server}': {e}")))?;
+        let msg_len = usize::from(u16::from_be_bytes(len_buf));
+        total_bytes = total_bytes.saturating_add(msg_len);
+        if total_bytes > MAX_ROOT_ZONE_BYTES {
+            return Err(CoreError::Upstream(
+                "AXFR root zone response exceeds 32 MiB safety limit".to_string(),
+            ));
+        }
+
+        let mut msg_buf = vec![0_u8; msg_len];
+        tokio::time::timeout_at(transfer_deadline, stream.read_exact(&mut msg_buf))
+            .await
+            .map_err(|_| CoreError::Upstream(format!("AXFR body timeout from '{server}'")))?
+            .map_err(|e| CoreError::Upstream(format!("AXFR body failed from '{server}': {e}")))?;
+
+        let msg = Message::from_vec(&msg_buf)
+            .map_err(|e| CoreError::Protocol(format!("invalid AXFR DNS message: {e}")))?;
+        if msg.id != tx_id {
+            return Err(CoreError::Protocol(
+                "AXFR transaction ID mismatch".to_string(),
+            ));
+        }
+        if msg.response_code != ResponseCode::NoError {
+            return Err(CoreError::Upstream(format!(
+                "AXFR server '{server}' returned {}",
+                msg.response_code
+            )));
+        }
+        if msg.answers.is_empty() {
+            return Err(CoreError::Upstream(format!(
+                "AXFR server '{server}' returned empty answer frame"
+            )));
+        }
+
+        for rec in msg.answers {
+            if rec.name.is_root() && rec.record_type() == RecordType::SOA {
+                soa_count += 1;
+            }
+            records.push(rec);
+        }
+        if soa_count >= 2 {
+            break;
+        }
+    }
+
+    Ok(records)
 }
 
 fn build_root_zone_client(bootstrap_dns: &[String]) -> Result<reqwest::Client> {
@@ -175,8 +395,6 @@ async fn fetch_root_zone_once<F>(
 where
     F: FnMut(RootZoneDownloadProgress),
 {
-    const MAX_ROOT_ZONE_BYTES: usize = 32 * 1024 * 1024;
-
     let mut req = client.get(url);
     if force_identity {
         req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");

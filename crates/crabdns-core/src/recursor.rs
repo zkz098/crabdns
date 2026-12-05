@@ -1,4 +1,3 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -8,180 +7,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hickory_proto::dnssec::{Proof, TrustAnchors};
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::{RData, Record};
-use hickory_resolver::TtlConfig;
-use hickory_resolver::config::{
-    OpportunisticEncryption, OpportunisticEncryptionConfig, OpportunisticEncryptionPersistence,
-    ResolverOpts,
-};
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::recursor::{QNameMinimization, RecursorError, RecursorOptions};
-use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
-use ts_rs::TS;
+use hickory_resolver::recursor::RecursorError;
 
 use crate::dnssec_anchors::NtaList;
-use crate::edns::has_dnssec_ok;
+use crate::edns::{EDE_DNSSEC_BOGUS, EDE_NETWORK_ERROR, EDE_NO_REACHABLE_AUTHORITY, has_dnssec_ok};
 use crate::error::{CoreError, Result};
 use crate::wire::base_response;
 
-const DEFAULT_EDNS_PAYLOAD_LEN: u16 = 1232;
-const DEFAULT_RECURSION_LIMIT: u8 = 24;
-const DEFAULT_NS_RECURSION_LIMIT: u8 = 24;
-const DEFAULT_NS_CACHE_SIZE: usize = 2_048;
-
-/// QNAME minimization mode (RFC 9156) for the built-in recursive resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum RecursiveQnameMinimization {
-    Strict,
-    #[default]
-    Relaxed,
-}
-
-/// IP family selection mode for the built-in recursive resolver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export)]
-pub enum RecursiveIpMode {
-    /// Detect local IPv6 egress availability at startup and skip IPv6 if unreachable.
-    #[default]
-    Auto,
-    /// Query both IPv4 and IPv6 root/authoritative servers unconditionally.
-    DualStack,
-    /// Restrict recursive queries to IPv4 only.
-    Ipv4Only,
-    /// Restrict recursive queries to IPv6 only.
-    Ipv6Only,
-}
-
-/// Configuration for the built-in recursive DNS resolver (`hickory-resolver::recursor`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct RecursiveConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub qname_minimization: RecursiveQnameMinimization,
-    #[serde(default)]
-    pub dnssec_validate: bool,
-    #[serde(default)]
-    pub case_randomization: bool,
-    /// Enable RFC 9539 opportunistic encryption (`DoT`) to authoritative servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub opportunistic_encryption: Option<bool>,
-    /// IPv4/IPv6 connectivity policy for iterative resolution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub ipv6_mode: Option<RecursiveIpMode>,
-    /// EDNS0 UDP payload size for outgoing iterative queries (default: 1232).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub edns_payload_len: Option<u16>,
-    /// Maximum recursion depth per query (default: 24).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub recursion_limit: Option<u8>,
-    /// Maximum recursion depth for resolving nameserver addresses (default: 24).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub ns_recursion_limit: Option<u8>,
-    /// Maximum number of cached nameserver pools (default: 2048).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub ns_cache_size: Option<usize>,
-    /// Internal recursor response cache capacity (default: 0, converged to outer `DnsCache`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    #[ts(type = "number | null")]
-    pub response_cache_size: Option<u64>,
-    /// Minimum cache TTL override (seconds) inside the recursor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub min_ttl_secs: Option<u32>,
-    /// Maximum cache TTL override (seconds) inside the recursor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub max_ttl_secs: Option<u32>,
-    /// Optional custom root hint IPs (uses IANA 13 root servers when empty).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub custom_root_hints: Option<Vec<String>>,
-    /// CIDR ranges explicitly allowed as authoritative servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub allow_server: Option<Vec<String>>,
-    /// Additional CIDR ranges denied as authoritative servers (appended to hickory defaults).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub deny_server: Option<Vec<String>>,
-    /// CIDR ranges filtered out from recursive answer records.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub deny_answers: Option<Vec<String>>,
-    /// Enable RFC 8806 local root zone serving & unknown-TLD NXDOMAIN synthesis (default: true when recursive enabled).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub local_root_zone: Option<bool>,
-    /// Enable RFC 8198 aggressive DNSSEC NSEC negative caching (default: true when DNSSEC is enabled).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub aggressive_nsec: Option<bool>,
-    /// Custom URL for fetching the RFC 8806 root zone file (defaults to `InterNIC` `root.zone`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub root_zone_url: Option<String>,
-}
-
-impl Default for RecursiveConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            qname_minimization: RecursiveQnameMinimization::Relaxed,
-            dnssec_validate: false,
-            case_randomization: false,
-            opportunistic_encryption: None,
-            ipv6_mode: None,
-            edns_payload_len: None,
-            recursion_limit: None,
-            ns_recursion_limit: None,
-            ns_cache_size: None,
-            response_cache_size: None,
-            min_ttl_secs: None,
-            max_ttl_secs: None,
-            custom_root_hints: None,
-            allow_server: None,
-            deny_server: None,
-            deny_answers: None,
-            local_root_zone: None,
-            aggressive_nsec: None,
-            root_zone_url: None,
-        }
-    }
-}
-
-/// Snapshot of runtime counters for [`BuiltinRecursor`].
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct RecursorStats {
-    #[ts(type = "number")]
-    pub queries_total: u64,
-    #[ts(type = "number")]
-    pub queries_succeeded: u64,
-    #[ts(type = "number")]
-    pub queries_nxdomain: u64,
-    #[ts(type = "number")]
-    pub queries_nodata: u64,
-    #[ts(type = "number")]
-    pub queries_dnssec_bogus: u64,
-    #[ts(type = "number")]
-    pub queries_timeout: u64,
-    #[ts(type = "number")]
-    pub queries_failed: u64,
-    pub ipv6_active: bool,
-}
+#[path = "recursor_config.rs"]
+mod config;
+use config::resolve_ip_family_flags;
+pub(crate) use config::{ROOT_SERVERS, build_recursor_options, build_root_hints};
+pub use config::{RecursiveConfig, RecursiveIpMode, RecursiveQnameMinimization, RecursorStats};
 
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
@@ -199,257 +37,47 @@ struct RecursorCounters {
 #[derive(Debug)]
 pub enum RecursorQueryError {
     Timeout,
+    CircuitOpen,
+    ConcurrencyLimited,
     DnssecBogus(String),
     Protocol(String),
     Upstream(String),
+}
+
+impl RecursorQueryError {
+    /// Maps this error to an RFC 8914 Extended DNS Error `(code, text)` pair.
+    pub fn to_ede(&self) -> (u16, String) {
+        match self {
+            Self::Timeout => (
+                EDE_NETWORK_ERROR,
+                "Recursive resolution timed out".to_string(),
+            ),
+            Self::CircuitOpen => (
+                EDE_NO_REACHABLE_AUTHORITY,
+                "Recursive zone circuit breaker open".to_string(),
+            ),
+            Self::ConcurrencyLimited => (
+                EDE_NETWORK_ERROR,
+                "Recursive concurrency budget exhausted".to_string(),
+            ),
+            Self::DnssecBogus(msg) => (EDE_DNSSEC_BOGUS, msg.clone()),
+            Self::Protocol(msg) => (EDE_NETWORK_ERROR, msg.clone()),
+            Self::Upstream(msg) => (EDE_NO_REACHABLE_AUTHORITY, msg.clone()),
+        }
+    }
 }
 
 impl std::fmt::Display for RecursorQueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Timeout => f.write_str("recursive resolution timed out"),
+            Self::CircuitOpen => f.write_str("recursive zone circuit breaker open"),
+            Self::ConcurrencyLimited => f.write_str("recursive concurrency budget exhausted"),
             Self::DnssecBogus(msg) => write!(f, "DNSSEC validation failed (bogus): {msg}"),
             Self::Protocol(msg) => f.write_str(msg),
             Self::Upstream(msg) => write!(f, "recursive resolution failed: {msg}"),
         }
     }
-}
-
-pub(crate) const ROOT_SERVERS: &[(&str, Ipv4Addr, Ipv6Addr)] = &[
-    (
-        "a.root-servers.net",
-        Ipv4Addr::new(198, 41, 0, 4),
-        Ipv6Addr::new(0x2001, 0x0503, 0xba3e, 0, 0, 0, 0x0002, 0x0030),
-    ),
-    (
-        "b.root-servers.net",
-        Ipv4Addr::new(170, 247, 170, 2),
-        Ipv6Addr::new(0x2801, 0x01b8, 0x0010, 0, 0, 0, 0, 0x000b),
-    ),
-    (
-        "c.root-servers.net",
-        Ipv4Addr::new(192, 33, 4, 12),
-        Ipv6Addr::new(0x2001, 0x0500, 0x0002, 0, 0, 0, 0, 0x000c),
-    ),
-    (
-        "d.root-servers.net",
-        Ipv4Addr::new(199, 7, 91, 13),
-        Ipv6Addr::new(0x2001, 0x0500, 0x002d, 0, 0, 0, 0, 0x000d),
-    ),
-    (
-        "e.root-servers.net",
-        Ipv4Addr::new(192, 203, 230, 10),
-        Ipv6Addr::new(0x2001, 0x0500, 0x00a8, 0, 0, 0, 0, 0x000e),
-    ),
-    (
-        "f.root-servers.net",
-        Ipv4Addr::new(192, 5, 5, 241),
-        Ipv6Addr::new(0x2001, 0x0500, 0x002f, 0, 0, 0, 0, 0x000f),
-    ),
-    (
-        "g.root-servers.net",
-        Ipv4Addr::new(192, 112, 36, 4),
-        Ipv6Addr::new(0x2001, 0x0500, 0x0012, 0, 0, 0, 0, 0x0d0d),
-    ),
-    (
-        "h.root-servers.net",
-        Ipv4Addr::new(198, 97, 190, 53),
-        Ipv6Addr::new(0x2001, 0x0500, 0x0001, 0, 0, 0, 0, 0x0053),
-    ),
-    (
-        "i.root-servers.net",
-        Ipv4Addr::new(192, 36, 148, 17),
-        Ipv6Addr::new(0x2001, 0x07fe, 0, 0, 0, 0, 0, 0x0053),
-    ),
-    (
-        "j.root-servers.net",
-        Ipv4Addr::new(192, 58, 128, 30),
-        Ipv6Addr::new(0x2001, 0x0503, 0x0c27, 0, 0, 0, 0x0002, 0x0030),
-    ),
-    (
-        "k.root-servers.net",
-        Ipv4Addr::new(193, 0, 14, 129),
-        Ipv6Addr::new(0x2001, 0x07fd, 0, 0, 0, 0, 0, 0x0001),
-    ),
-    (
-        "l.root-servers.net",
-        Ipv4Addr::new(199, 7, 83, 42),
-        Ipv6Addr::new(0x2001, 0x0500, 0x009f, 0, 0, 0, 0, 0x0042),
-    ),
-    (
-        "m.root-servers.net",
-        Ipv4Addr::new(202, 12, 27, 33),
-        Ipv6Addr::new(0x2001, 0x0dc3, 0, 0, 0, 0, 0, 0x0035),
-    ),
-];
-
-/// Synchronous kernel routing-table probe to detect whether IPv6 egress is available.
-fn detect_ipv6_egress() -> bool {
-    let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
-    else {
-        return false;
-    };
-    let a_root_v6 = SocketAddr::new(IpAddr::V6(ROOT_SERVERS[0].2), 53);
-    sock.connect(a_root_v6).is_ok()
-}
-
-fn resolve_ip_family_flags(mode: RecursiveIpMode) -> (bool, bool) {
-    match mode {
-        RecursiveIpMode::Auto => (true, detect_ipv6_egress()),
-        RecursiveIpMode::DualStack => (true, true),
-        RecursiveIpMode::Ipv4Only => (true, false),
-        RecursiveIpMode::Ipv6Only => (false, true),
-    }
-}
-
-fn parse_ip_nets(raw: &[String], label: &str) -> Result<Vec<IpNet>> {
-    let mut out = Vec::with_capacity(raw.len());
-    for entry in raw {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let net = IpNet::from_str(trimmed).map_err(|e| {
-            CoreError::Config(format!("invalid recursive {label} CIDR '{trimmed}': {e}"))
-        })?;
-        out.push(net);
-    }
-    Ok(out)
-}
-
-pub(super) fn build_root_hints(
-    config: &RecursiveConfig,
-    use_v4: bool,
-    use_v6: bool,
-) -> Result<Vec<IpAddr>> {
-    if let Some(custom_hints) = config.custom_root_hints.as_ref().filter(|v| !v.is_empty()) {
-        let mut ips = Vec::with_capacity(custom_hints.len());
-        for entry in custom_hints {
-            let trimmed = entry.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let ip = IpAddr::from_str(trimmed).map_err(|e| {
-                CoreError::Config(format!("invalid custom root hint IP '{trimmed}': {e}"))
-            })?;
-            if (ip.is_ipv4() && use_v4) || (ip.is_ipv6() && use_v6) {
-                ips.push(ip);
-            }
-        }
-        if ips.is_empty() {
-            return Err(CoreError::Config(
-                "custom_root_hints has no reachable IP matching the selected IPv4/IPv6 mode"
-                    .to_string(),
-            ));
-        }
-        return Ok(ips);
-    }
-
-    let mut ips = Vec::with_capacity(ROOT_SERVERS.len() * 2);
-    for &(_, v4, v6) in ROOT_SERVERS {
-        if use_v4 {
-            ips.push(IpAddr::V4(v4));
-        }
-        if use_v6 {
-            ips.push(IpAddr::V6(v6));
-        }
-    }
-    Ok(ips)
-}
-
-pub(super) fn build_recursor_options(
-    config: &RecursiveConfig,
-    use_v4: bool,
-    use_v6: bool,
-    oe_state_path: Option<&PathBuf>,
-) -> Result<RecursorOptions> {
-    let mut options = RecursorOptions {
-        case_randomization: config.case_randomization,
-        qname_minimization: match config.qname_minimization {
-            RecursiveQnameMinimization::Strict => QNameMinimization::Strict,
-            RecursiveQnameMinimization::Relaxed => QNameMinimization::Relaxed,
-        },
-        edns_payload_len: config
-            .edns_payload_len
-            .unwrap_or(DEFAULT_EDNS_PAYLOAD_LEN)
-            .clamp(512, 4096),
-        recursion_limit: config
-            .recursion_limit
-            .unwrap_or(DEFAULT_RECURSION_LIMIT)
-            .clamp(1, 64),
-        ns_recursion_limit: config
-            .ns_recursion_limit
-            .unwrap_or(DEFAULT_NS_RECURSION_LIMIT)
-            .clamp(1, 64),
-        ns_cache_size: config
-            .ns_cache_size
-            .unwrap_or(DEFAULT_NS_CACHE_SIZE)
-            .max(64),
-        // Keep a compact internal recursor cache (default 4096) for intermediate NS/DNSSEC lookups.
-        response_cache_size: config.response_cache_size.unwrap_or(4_096),
-        opportunistic_encryption: if config.opportunistic_encryption.unwrap_or(false) {
-            OpportunisticEncryption::Enabled {
-                config: OpportunisticEncryptionConfig {
-                    persistence: oe_state_path.map(|p| OpportunisticEncryptionPersistence {
-                        path: p.clone(),
-                        save_interval: Duration::from_secs(600),
-                    }),
-                    ..OpportunisticEncryptionConfig::default()
-                },
-            }
-        } else {
-            OpportunisticEncryption::Disabled
-        },
-        ..RecursorOptions::default()
-    };
-
-    if config.min_ttl_secs.is_some() || config.max_ttl_secs.is_some() {
-        let mut resolver_opts = ResolverOpts::default();
-        if let Some(min_ttl) = config.min_ttl_secs {
-            let dur = Some(Duration::from_secs(u64::from(min_ttl)));
-            resolver_opts.positive_min_ttl = dur;
-            resolver_opts.negative_min_ttl = dur;
-        }
-        if let Some(max_ttl) = config.max_ttl_secs {
-            let dur = Some(Duration::from_secs(u64::from(max_ttl)));
-            resolver_opts.positive_max_ttl = dur;
-            resolver_opts.negative_max_ttl = dur;
-        }
-        options.cache_policy = TtlConfig::from_opts(&resolver_opts);
-    }
-
-    if let Some(allow_raw) = config.allow_server.as_deref() {
-        let allow_server = parse_ip_nets(allow_raw, "allow_server")?;
-        if !allow_server.is_empty() {
-            options.allow_server.extend(allow_server);
-        }
-    }
-
-    if let Some(deny_raw) = config.deny_server.as_deref() {
-        let deny_server = parse_ip_nets(deny_raw, "deny_server")?;
-        if !deny_server.is_empty() {
-            options.deny_server.extend(deny_server);
-        }
-    }
-    if !use_v6 {
-        options
-            .deny_server
-            .push(IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
-    }
-    if !use_v4 {
-        options
-            .deny_server
-            .push(IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-    }
-
-    if let Some(deny_ans_raw) = config.deny_answers.as_deref() {
-        let deny_answers = parse_ip_nets(deny_ans_raw, "deny_answers")?;
-        if !deny_answers.is_empty() {
-            options.deny_answers.extend(deny_answers);
-        }
-    }
-
-    Ok(options)
 }
 
 fn is_dnssec_bogus_error(err: &RecursorError) -> bool {
@@ -506,15 +134,19 @@ pub const RECURSIVE_UPSTREAM_LABEL: &str = "recursive://builtin";
 
 #[path = "recursor_guard.rs"]
 mod guard;
-use guard::{RecursorPair, RecursorReliabilityGuard};
+use guard::{GuardConfig, RecursorPair, RecursorReliabilityGuard};
 
 /// Built-in iterative DNS resolver powered by `hickory_resolver::recursor::Recursor`.
+#[allow(clippy::struct_excessive_bools)]
 pub struct BuiltinRecursor {
     primary: RecursorPair,
     v4_fallback: Option<RecursorPair>,
     timeout: Duration,
     dnssec_validate: bool,
     ipv6_active: bool,
+    relay_fallback_on_failure: bool,
+    warmup_enabled: bool,
+    warmup_domains: Vec<String>,
     ntas: Arc<NtaList>,
     stats: RecursorCounters,
     guard: RecursorReliabilityGuard,
@@ -582,6 +214,15 @@ impl BuiltinRecursor {
             None
         };
         let has_v4_fallback = v4_fallback.is_some();
+        let guard_cfg = GuardConfig::from_recursive_config(config);
+        let warmup_domains = config
+            .warmup_domains
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
 
         Ok(Self {
             primary,
@@ -589,9 +230,12 @@ impl BuiltinRecursor {
             timeout: Duration::from_millis(timeout_ms.max(8_000)),
             dnssec_validate: config.dnssec_validate,
             ipv6_active: use_v6,
+            relay_fallback_on_failure: config.relay_fallback_on_failure.unwrap_or(false),
+            warmup_enabled: config.warmup_enabled.unwrap_or(true),
+            warmup_domains,
             ntas,
             stats: RecursorCounters::default(),
-            guard: RecursorReliabilityGuard::new(has_v4_fallback),
+            guard: RecursorReliabilityGuard::with_config(has_v4_fallback, guard_cfg),
         })
     }
 
@@ -605,6 +249,11 @@ impl BuiltinRecursor {
         self.ipv6_active && !self.guard.is_v6_suppressed()
     }
 
+    /// Returns whether relay upstream fallback on recursive failure is enabled.
+    pub fn relay_fallback_on_failure(&self) -> bool {
+        self.relay_fallback_on_failure
+    }
+
     /// Returns a snapshot of runtime query counters for this recursor.
     pub fn stats(&self) -> RecursorStats {
         RecursorStats {
@@ -616,6 +265,10 @@ impl BuiltinRecursor {
             queries_timeout: self.stats.queries_timeout.load(Ordering::Relaxed),
             queries_failed: self.stats.queries_failed.load(Ordering::Relaxed),
             ipv6_active: self.is_ipv6_active(),
+            active_inflight: self.guard.active_inflight(),
+            open_zones_count: self.guard.open_zones_count(),
+            circuit_breaker_rejects: self.guard.circuit_breaker_rejects(),
+            concurrency_rejects: self.guard.concurrency_rejects(),
         }
     }
 
@@ -624,6 +277,16 @@ impl BuiltinRecursor {
     pub async fn query_message(
         &self,
         request: &Message,
+    ) -> std::result::Result<(Vec<u8>, String), RecursorQueryError> {
+        self.query_message_with_priority(request, false).await
+    }
+
+    /// Resolves a parsed DNS request with explicit foreground (`is_background = false`)
+    /// or background (`is_background = true`) concurrency budget priority.
+    pub async fn query_message_with_priority(
+        &self,
+        request: &Message,
+        is_background: bool,
     ) -> std::result::Result<(Vec<u8>, String), RecursorQueryError> {
         let Some(question) = request.queries.first() else {
             return Err(RecursorQueryError::Protocol(
@@ -637,16 +300,14 @@ impl BuiltinRecursor {
         fqdn_name.set_fqdn(true);
         let fqdn_str = fqdn_name.to_ascii();
 
-        if self.guard.is_zone_open(&fqdn_str) {
+        if !self.guard.try_enter_zone(&fqdn_str) {
             self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
-            return Err(RecursorQueryError::Timeout);
+            return Err(RecursorQueryError::CircuitOpen);
         }
 
-        let Some(_permit) = self.guard.acquire_permit().await else {
+        let Some(_permit) = self.guard.acquire_permit(is_background).await else {
             self.stats.queries_failed.fetch_add(1, Ordering::Relaxed);
-            return Err(RecursorQueryError::Upstream(
-                "recursive concurrency budget exhausted".to_string(),
-            ));
+            return Err(RecursorQueryError::ConcurrencyLimited);
         };
 
         let query = Query::query(fqdn_name, question.query_type());
@@ -670,7 +331,7 @@ impl BuiltinRecursor {
         )
         .await
         else {
-            self.guard.record_timeout(&fqdn_str);
+            self.guard.record_failure(&fqdn_str, true);
             self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
             return Err(RecursorQueryError::Timeout);
         };
@@ -715,10 +376,11 @@ impl BuiltinRecursor {
                     return Err(RecursorQueryError::DnssecBogus(err.to_string()));
                 }
                 if err.is_timeout() {
-                    self.guard.record_timeout(&fqdn_str);
+                    self.guard.record_failure(&fqdn_str, true);
                     self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
                     return Err(RecursorQueryError::Timeout);
                 }
+                self.guard.record_failure(&fqdn_str, false);
                 self.stats.queries_failed.fetch_add(1, Ordering::Relaxed);
                 Err(RecursorQueryError::Upstream(err.to_string()))
             }
@@ -727,12 +389,77 @@ impl BuiltinRecursor {
 
     /// Resolves a raw DNS wire query iteratively from the root hints.
     pub async fn query_raw(&self, query_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+        self.query_raw_with_priority(query_bytes, false).await
+    }
+
+    /// Resolves a raw DNS wire query with background priority (for cache prefetch).
+    pub async fn query_raw_background(&self, query_bytes: &[u8]) -> Result<(Vec<u8>, String)> {
+        self.query_raw_with_priority(query_bytes, true).await
+    }
+
+    async fn query_raw_with_priority(
+        &self,
+        query_bytes: &[u8],
+        is_background: bool,
+    ) -> Result<(Vec<u8>, String)> {
         let request =
             Message::from_vec(query_bytes).map_err(|e| CoreError::Protocol(e.to_string()))?;
-        self.query_message(&request).await.map_err(|err| match err {
-            RecursorQueryError::Protocol(msg) => CoreError::Protocol(msg),
-            other => CoreError::Upstream(other.to_string()),
-        })
+        self.query_message_with_priority(&request, is_background)
+            .await
+            .map_err(|err| match err {
+                RecursorQueryError::Protocol(msg) => CoreError::Protocol(msg),
+                other => CoreError::Upstream(other.to_string()),
+            })
+    }
+
+    /// Spawns a non-blocking background warm-up task to prime root NS/DNSKEY and
+    /// common TLD delegations in the internal recursor cache.
+    pub fn spawn_warmup(self: &Arc<Self>) {
+        if !self.warmup_enabled {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let rec = Arc::clone(self);
+        handle.spawn(async move {
+            use hickory_proto::op::OpCode;
+            use hickory_proto::rr::{Name, RecordType};
+
+            let mut targets: Vec<(&str, RecordType)> = vec![(".", RecordType::NS)];
+            if rec.dnssec_validate {
+                targets.push((".", RecordType::DNSKEY));
+            }
+            targets.extend([
+                ("com.", RecordType::NS),
+                ("net.", RecordType::NS),
+                ("org.", RecordType::NS),
+            ]);
+
+            let mut warmed = 0usize;
+            for (domain, qtype) in targets {
+                if let Ok(name) = Name::from_str(domain) {
+                    let mut req = Message::new(0, MessageType::Query, OpCode::Query);
+                    req.metadata.recursion_desired = true;
+                    req.add_query(Query::query(name, qtype));
+                    if rec.query_message_with_priority(&req, true).await.is_ok() {
+                        warmed += 1;
+                    }
+                }
+            }
+
+            for domain in &rec.warmup_domains {
+                if let Ok(name) = Name::from_str(domain) {
+                    let mut req = Message::new(0, MessageType::Query, OpCode::Query);
+                    req.metadata.recursion_desired = true;
+                    req.add_query(Query::query(name, RecordType::A));
+                    if rec.query_message_with_priority(&req, true).await.is_ok() {
+                        warmed += 1;
+                    }
+                }
+            }
+            tracing::debug!(warmed, "recursive resolver startup warm-up completed");
+        });
     }
 }
 

@@ -330,25 +330,61 @@ impl DnsPipeline {
         if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
-            if let Some(hit) = self.try_local_recursive_shortcuts(request, primary_flags) {
-                return Ok(hit);
-            }
-            return recursor
-                .query_message(request)
-                .await
-                .map_err(|err| match err {
-                    RecursorQueryError::DnssecBogus(_) => {
-                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
-                    }
-                    other => ExchangeError::UpstreamFailed(other.to_string()),
-                });
+            return self
+                .execute_recursor_query(
+                    &recursor,
+                    &route.pool,
+                    request,
+                    primary_query,
+                    domain,
+                    primary_flags,
+                )
+                .await;
         }
 
         self.exchange_and_validate(&route.pool, primary_query, domain, primary_flags)
             .await
     }
 
-    fn try_local_recursive_shortcuts(
+    async fn execute_recursor_query(
+        &self,
+        recursor: &crate::recursor::BuiltinRecursor,
+        fallback_pool: &UpstreamPool,
+        request: &Message,
+        fallback_query: &[u8],
+        domain: &str,
+        flags: PolicyFlags,
+    ) -> std::result::Result<(Vec<u8>, String), ExchangeError> {
+        if let Some(hit) = self.try_local_recursive_shortcuts(request, flags) {
+            return Ok(hit);
+        }
+        match recursor.query_message(request).await {
+            Ok(res) => Ok(res),
+            Err(RecursorQueryError::DnssecBogus(_)) => Err(ExchangeError::DnssecBogus(
+                RECURSIVE_UPSTREAM_LABEL.to_string(),
+            )),
+            Err(err) => {
+                if recursor.relay_fallback_on_failure() && fallback_pool.has_healthy_endpoint() {
+                    tracing::warn!(
+                        domain = %domain,
+                        error = %err,
+                        "recursive resolution failed; falling back to configured upstream pool"
+                    );
+                    return self
+                        .exchange_and_validate(fallback_pool, fallback_query, domain, flags)
+                        .await;
+                }
+                let (ede_code, ede_text) = err.to_ede();
+                Err(ExchangeError::UpstreamFailedWithEde {
+                    message: err.to_string(),
+                    ede_code,
+                    ede_text,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn try_local_recursive_shortcuts(
         &self,
         request: &Message,
         flags: PolicyFlags,
@@ -399,18 +435,16 @@ impl DnsPipeline {
         if route.use_recursor
             && let Some(recursor) = self.recursor.load_full()
         {
-            if let Some(hit) = self.try_local_recursive_shortcuts(request, primary_flags) {
-                return Ok(hit);
-            }
-            return recursor
-                .query_message(request)
-                .await
-                .map_err(|err| match err {
-                    RecursorQueryError::DnssecBogus(_) => {
-                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
-                    }
-                    other => ExchangeError::UpstreamFailed(other.to_string()),
-                });
+            return self
+                .execute_recursor_query(
+                    &recursor,
+                    &route.pool,
+                    request,
+                    primary_query,
+                    &meta.domain,
+                    primary_flags,
+                )
+                .await;
         }
 
         let primary_res = self
@@ -681,26 +715,24 @@ impl DnsPipeline {
             Some(&target.policy),
             target.is_local_route,
         );
-        if target.use_recursor
-            && let Some(recursor) = self.recursor.load_full()
-        {
-            if let Some(hit) = self.try_local_recursive_shortcuts(request, target_flags) {
-                return Ok(hit);
-            }
-            return recursor
-                .query_message(request)
-                .await
-                .map_err(|err| match err {
-                    RecursorQueryError::DnssecBogus(_) => {
-                        ExchangeError::DnssecBogus(RECURSIVE_UPSTREAM_LABEL.to_string())
-                    }
-                    other => ExchangeError::UpstreamFailed(other.to_string()),
-                });
-        }
         let ecs_cfg = target.policy.resolve_ecs_config(global_ecs);
         let ecs_subnet = resolve_ecs_subnet(&ecs_cfg, meta.client_addr.ip());
         let query_wire =
             Self::build_upstream_query(request, raw_query, ecs_subnet, target_flags.dnssec_on);
+        if target.use_recursor
+            && let Some(recursor) = self.recursor.load_full()
+        {
+            return self
+                .execute_recursor_query(
+                    &recursor,
+                    &target.pool,
+                    request,
+                    &query_wire,
+                    &meta.domain,
+                    target_flags,
+                )
+                .await;
+        }
         self.exchange_and_validate(&target.pool, &query_wire, &meta.domain, target_flags)
             .await
     }

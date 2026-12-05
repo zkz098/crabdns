@@ -105,7 +105,7 @@ impl DnsPipeline {
             };
             if let Some(rec) = recursor {
                 let Ok(Ok((resp_bytes, _))) =
-                    tokio::time::timeout(budget, rec.query_raw(&query_wire)).await
+                    tokio::time::timeout(budget, rec.query_raw_background(&query_wire)).await
                 else {
                     return;
                 };
@@ -380,44 +380,64 @@ impl DnsPipeline {
                 });
                 Err(resp)
             }
-            Err(ExchangeError::UpstreamFailed(err)) => {
-                if self.serve_stale_enabled.load(Ordering::Relaxed)
-                    && let Some(stale_bytes) =
-                        self.cache.load().get_stale_fallback(&cache_key, request.id)
-                {
-                    tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed; serving RFC 8767 stale answer");
-                    let resp_with_ede = self.maybe_attach_ede(
-                        request,
-                        stale_bytes,
-                        EDE_STALE_ANSWER,
-                        Some("Stale answer served after upstream failure"),
-                    );
-                    let parsed = Message::from_vec(&resp_with_ede).ok();
-                    guard.complete(Ok((resp_with_ede.clone(), "cache:stale".to_string())));
-                    return Ok((resp_with_ede, "cache:stale".to_string(), parsed));
-                }
-                tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed");
-                guard.complete(Err(err));
-                self.emit_log(
-                    meta,
-                    QueryOutcome::Error,
-                    None,
-                    None,
-                    None,
-                    "SERVFAIL",
-                    Vec::new(),
-                );
-                let resp = build_error_response(request, ResponseCode::ServFail).map(|bytes| {
-                    self.maybe_attach_ede(
-                        request,
-                        bytes,
-                        EDE_NO_REACHABLE_AUTHORITY,
-                        Some("All upstream servers failed"),
-                    )
-                });
-                Err(resp)
-            }
+            Err(ExchangeError::UpstreamFailed(err)) => self.handle_upstream_failed_with_ede(
+                guard,
+                request,
+                meta,
+                &cache_key,
+                err,
+                EDE_NO_REACHABLE_AUTHORITY,
+                "All upstream servers failed",
+            ),
+            Err(ExchangeError::UpstreamFailedWithEde {
+                message,
+                ede_code,
+                ede_text,
+            }) => self.handle_upstream_failed_with_ede(
+                guard, request, meta, &cache_key, message, ede_code, &ede_text,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn handle_upstream_failed_with_ede(
+        &self,
+        guard: FlightGuard<CacheKey, (Vec<u8>, String)>,
+        request: &Message,
+        meta: &LogMeta,
+        cache_key: &CacheKey,
+        err: String,
+        ede_code: u16,
+        ede_text: &str,
+    ) -> std::result::Result<(Vec<u8>, String, Option<Message>), Result<Vec<u8>>> {
+        if self.serve_stale_enabled.load(Ordering::Relaxed)
+            && let Some(stale_bytes) = self.cache.load().get_stale_fallback(cache_key, request.id)
+        {
+            tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed; serving RFC 8767 stale answer");
+            let resp_with_ede = self.maybe_attach_ede(
+                request,
+                stale_bytes,
+                EDE_STALE_ANSWER,
+                Some("Stale answer served after upstream failure"),
+            );
+            let parsed = Message::from_vec(&resp_with_ede).ok();
+            guard.complete(Ok((resp_with_ede.clone(), "cache:stale".to_string())));
+            return Ok((resp_with_ede, "cache:stale".to_string(), parsed));
+        }
+        tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed");
+        guard.complete(Err(err));
+        self.emit_log(
+            meta,
+            QueryOutcome::Error,
+            None,
+            None,
+            None,
+            "SERVFAIL",
+            Vec::new(),
+        );
+        let resp = build_error_response(request, ResponseCode::ServFail)
+            .map(|bytes| self.maybe_attach_ede(request, bytes, ede_code, Some(ede_text)));
+        Err(resp)
     }
 
     pub(crate) async fn await_singleflight_follower(

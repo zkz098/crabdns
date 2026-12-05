@@ -771,20 +771,12 @@ fn apply_recursive_updates(
     let local_root_enabled =
         next.recursive.enabled && next.recursive.local_root_zone.unwrap_or(true);
     pipe.set_local_root_enabled(local_root_enabled);
-    if local_root_enabled && pipe.recursive_status().1.is_none() {
-        let root_zone_path = std::path::PathBuf::from(&next.bootstrap.data_dir).join("root.zone");
-        if root_zone_path.is_file() {
-            let pipe_clone = Arc::clone(pipe);
-            tokio::spawn(async move {
-                if let Ok(Ok(parsed)) = tokio::task::spawn_blocking(move || {
-                    crabdns_core::LocalRootZone::load_from_file(&root_zone_path)
-                })
-                .await
-                {
-                    pipe_clone.swap_local_root(Some(Arc::new(parsed)));
-                }
-            });
-        }
+    if local_root_enabled {
+        pipe.spawn_local_root_preload(
+            &next.recursive,
+            &next.bootstrap.data_dir,
+            &next.dnssec_trust_anchors,
+        );
     }
     pipe.set_aggressive_nsec_enabled(next.recursive.aggressive_nsec.unwrap_or(true));
     match next_recursor {

@@ -183,8 +183,9 @@ impl DnsPipeline {
         self.aggressive_nsec_enabled
             .store(config.aggressive_nsec.unwrap_or(true), Ordering::Relaxed);
         if config.enabled {
-            let built = self.build_recursor_with_data_dir(config, timeout_ms, data_dir)?;
-            self.recursor.store(Some(Arc::new(built)));
+            let built = Arc::new(self.build_recursor_with_data_dir(config, timeout_ms, data_dir)?);
+            built.spawn_warmup();
+            self.recursor.store(Some(built));
         } else {
             self.recursor.store(None);
         }
@@ -192,11 +193,55 @@ impl DnsPipeline {
     }
 
     pub fn swap_recursor(&self, recursor: Option<Arc<BuiltinRecursor>>) {
+        if let Some(ref rec) = recursor {
+            rec.spawn_warmup();
+        }
         self.recursor.store(recursor);
     }
 
     pub fn swap_local_root(&self, root: Option<Arc<crate::local_root::LocalRootZone>>) {
         self.local_root.store(root);
+    }
+
+    pub fn spawn_local_root_preload(
+        self: &Arc<Self>,
+        config: &RecursiveConfig,
+        data_dir: &std::path::Path,
+        trust_anchor_lines: &[String],
+    ) {
+        if self.local_root.load().is_some() {
+            return;
+        }
+        let custom_path = config
+            .root_zone_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let check_expiry = custom_path.is_none();
+        let root_zone_path =
+            custom_path.map_or_else(|| data_dir.join("root.zone"), std::path::PathBuf::from);
+        if !root_zone_path.is_file() {
+            return;
+        }
+        let pipe_clone = Arc::clone(self);
+        let anchors = (!trust_anchor_lines.is_empty())
+            .then(|| crate::dnssec_anchors::parse_trust_anchors(trust_anchor_lines).ok())
+            .flatten();
+        let require_dnssec = config.dnssec_validate;
+        tokio::spawn(async move {
+            if let Ok(Ok(zone)) = tokio::task::spawn_blocking(move || {
+                crate::local_root::load_root_zone_from_path_verified(
+                    &root_zone_path,
+                    anchors.as_ref(),
+                    check_expiry,
+                    require_dnssec,
+                )
+            })
+            .await
+            {
+                pipe_clone.swap_local_root(Some(zone));
+            }
+        });
     }
 
     pub fn set_local_root_enabled(&self, enabled: bool) {

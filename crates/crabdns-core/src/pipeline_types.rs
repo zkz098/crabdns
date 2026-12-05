@@ -205,4 +205,9 @@ pub(crate) struct PolicyFlags {
 pub(crate) enum ExchangeError {
     DnssecBogus(String),
     UpstreamFailed(String),
+    UpstreamFailedWithEde {
+        message: String,
+        ede_code: u16,
+        ede_text: String,
+    },
 }

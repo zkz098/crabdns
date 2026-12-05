@@ -88,8 +88,9 @@ pub use lan::{DdrConfig, HostsMatch, HostsTable, PrivatePtrRouter};
 pub use llmnr::LlmnrNameResolver;
 pub use local_root::{
     DEFAULT_ROOT_ZONE_URL, LOCAL_ROOT_UPSTREAM_LABEL, LocalRootStats, LocalRootZone,
-    RootZoneDownloadProgress, fetch_and_store_root_zone, fetch_and_store_root_zone_with_bootstrap,
-    fetch_and_store_root_zone_with_progress,
+    RootZoneDownloadProgress, fetch_and_store_root_zone, fetch_and_store_root_zone_axfr,
+    fetch_and_store_root_zone_with_bootstrap, fetch_and_store_root_zone_with_progress,
+    load_root_zone_from_path_verified,
 };
 pub use mdns::MdnsNameResolver;
 pub use neighbor::{NeighborTable, PROC_NET_ARP_PATH, normalize_mac};

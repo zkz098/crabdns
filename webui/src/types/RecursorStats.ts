@@ -3,4 +3,4 @@
 /**
  * Snapshot of runtime counters for [`BuiltinRecursor`].
  */
-export type RecursorStats = { queries_total: number, queries_succeeded: number, queries_nxdomain: number, queries_nodata: number, queries_dnssec_bogus: number, queries_timeout: number, queries_failed: number, ipv6_active: boolean, };
+export type RecursorStats = { queries_total: number, queries_succeeded: number, queries_nxdomain: number, queries_nodata: number, queries_dnssec_bogus: number, queries_timeout: number, queries_failed: number, ipv6_active: boolean, active_inflight: number, open_zones_count: number, circuit_breaker_rejects: number, concurrency_rejects: number, };
