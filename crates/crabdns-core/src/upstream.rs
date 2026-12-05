@@ -18,10 +18,10 @@ use crate::upstream_proxy::{ParsedProxy, exchange_endpoint_via_proxy};
 pub use crate::upstream_transport::UpstreamEndpoint;
 pub use crate::upstream_transport::UpstreamStatus;
 use crate::upstream_transport::{
-    ConnPool, H3Session, UdpSocketPool, build_doq_client_config, build_h3_client_config,
-    exchange_doh, exchange_doq_addrs, exchange_dot_addrs, exchange_h3_addrs, exchange_tcp_pooled,
-    exchange_udp, is_udp_truncated, try_exchange_doq_pooled, try_exchange_dot_pooled,
-    try_exchange_h3_pooled,
+    ConnPool, H3Session, MuxConnPool, UdpSocketPool, build_doq_client_config,
+    build_h3_client_config, exchange_doh, exchange_doq_addrs, exchange_dot_addrs,
+    exchange_h3_addrs, exchange_tcp_pooled, exchange_udp, is_udp_truncated,
+    try_exchange_doq_pooled, try_exchange_dot_pooled, try_exchange_h3_pooled,
 };
 pub(crate) use crate::upstream_transport::{
     endpoint_label, read_tcp_framed, send_tcp_framed, split_host_port,
@@ -39,8 +39,8 @@ pub struct UpstreamPool {
     udp_pools: Vec<UdpSocketPool>,
     tcp_pools: Vec<ConnPool<TcpStream>>,
     dot_pools: Vec<ConnPool<TlsStream<TcpStream>>>,
-    doq_pools: Vec<ConnPool<quinn::Connection>>,
-    h3_pools: Vec<ConnPool<H3Session>>,
+    doq_pools: Vec<MuxConnPool<quinn::Connection>>,
+    h3_pools: Vec<MuxConnPool<H3Session>>,
     strategy: UpstreamStrategy,
     timeout: Duration,
     bootstrap: BootstrapResolver,
@@ -120,8 +120,12 @@ impl UpstreamPool {
             .collect();
         let tcp_pools = (0..endpoints.len()).map(|_| ConnPool::default()).collect();
         let dot_pools = (0..endpoints.len()).map(|_| ConnPool::default()).collect();
-        let quic_pools = (0..endpoints.len()).map(|_| ConnPool::default()).collect();
-        let h3_pools = (0..endpoints.len()).map(|_| ConnPool::default()).collect();
+        let quic_pools = (0..endpoints.len())
+            .map(|_| MuxConnPool::default())
+            .collect();
+        let h3_pools = (0..endpoints.len())
+            .map(|_| MuxConnPool::default())
+            .collect();
         let timeout = Duration::from_millis(timeout_ms);
         let bootstrap = BootstrapResolver::new(bootstrap_dns, timeout)?;
 
@@ -418,7 +422,8 @@ impl UpstreamPool {
             }
             UpstreamEndpoint::Doh { url } => exchange_doh(&self.http_client, url, query_wire).await,
             UpstreamEndpoint::Doq { addr, server_name } => {
-                if let Some(resp) = try_exchange_doq_pooled(&self.doq_pools[idx], query_wire).await
+                if let Some(resp) =
+                    try_exchange_doq_pooled(&self.doq_pools[idx], query_wire, self.timeout).await
                 {
                     return Ok(resp);
                 }
@@ -435,7 +440,7 @@ impl UpstreamPool {
             }
             UpstreamEndpoint::Doh3 { url, host, port } => {
                 if let Some(resp) =
-                    try_exchange_h3_pooled(&self.h3_pools[idx], url, query_wire).await
+                    try_exchange_h3_pooled(&self.h3_pools[idx], url, query_wire, self.timeout).await
                 {
                     return Ok(resp);
                 }

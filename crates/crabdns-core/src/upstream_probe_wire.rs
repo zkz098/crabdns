@@ -289,7 +289,7 @@ pub(crate) async fn exchange_once(
                 let (host, port) = split_host_port(addr, 853);
                 let addrs = ctx.bootstrap.resolve_socket_addrs(&host, port).await?;
                 let doq_cfg = crate::upstream_transport::build_doq_client_config()?;
-                let pool = crate::upstream_transport::ConnPool::default();
+                let pool = crate::upstream_transport::MuxConnPool::default();
                 let wire = crate::upstream_transport::exchange_doq_addrs(
                     &doq_cfg,
                     &addrs,
@@ -303,7 +303,7 @@ pub(crate) async fn exchange_once(
             UpstreamEndpoint::Doh3 { url, host, port } => {
                 let addrs = ctx.bootstrap.resolve_socket_addrs(host, *port).await?;
                 let h3_cfg = crate::upstream_transport::build_h3_client_config()?;
-                let pool = crate::upstream_transport::ConnPool::default();
+                let pool = crate::upstream_transport::MuxConnPool::default();
                 let wire = Box::pin(crate::upstream_transport::exchange_h3_addrs(
                     &h3_cfg, &addrs, &pool, host, url, query_wire,
                 ))

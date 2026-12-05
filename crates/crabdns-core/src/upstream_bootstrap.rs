@@ -15,9 +15,9 @@ use tokio_rustls::rustls::ClientConfig;
 use crate::error::{CoreError, Result};
 use crate::singleflight::{FlightRole, Singleflight, wait_follower};
 use crate::upstream_transport::{
-    ConnPool, H3Session, build_doq_client_config, build_h3_client_config, exchange_doh,
-    exchange_doq_addrs, exchange_dot_addrs, exchange_h3_addrs, exchange_tcp, parse_h3_url,
-    parse_socket_addr, shared_root_certs, split_host_port, try_exchange_doq_pooled,
+    ConnPool, H3Session, MuxConnPool, build_doq_client_config, build_h3_client_config,
+    exchange_doh, exchange_doq_addrs, exchange_dot_addrs, exchange_h3_addrs, exchange_tcp,
+    parse_h3_url, parse_socket_addr, shared_root_certs, split_host_port, try_exchange_doq_pooled,
     try_exchange_dot_pooled, try_exchange_h3_pooled,
 };
 
@@ -52,13 +52,13 @@ enum BootstrapEndpoint {
     Doq {
         addr: SocketAddr,
         server_name: String,
-        pool: Arc<ConnPool<quinn::Connection>>,
+        pool: Arc<MuxConnPool<quinn::Connection>>,
     },
     Doh3 {
         url: String,
         addr: SocketAddr,
         server_name: String,
-        pool: Arc<ConnPool<H3Session>>,
+        pool: Arc<MuxConnPool<H3Session>>,
     },
 }
 
@@ -95,7 +95,7 @@ fn parse_bootstrap_endpoint(raw: &str) -> Result<BootstrapEndpoint> {
         return Ok(BootstrapEndpoint::Doq {
             addr,
             server_name,
-            pool: Arc::new(ConnPool::default()),
+            pool: Arc::new(MuxConnPool::default()),
         });
     }
     if let Some(rest) = trimmed.strip_prefix("h3://") {
@@ -105,7 +105,7 @@ fn parse_bootstrap_endpoint(raw: &str) -> Result<BootstrapEndpoint> {
             url,
             addr,
             server_name,
-            pool: Arc::new(ConnPool::default()),
+            pool: Arc::new(MuxConnPool::default()),
         });
     }
     if trimmed.starts_with("https://") {
@@ -394,7 +394,7 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) = try_exchange_doq_pooled(pool, wire).await {
+                if let Some(resp) = try_exchange_doq_pooled(pool, wire, self.inner.timeout).await {
                     return Ok(resp);
                 }
                 let cfg = self.inner.doq_client_config.as_ref().ok_or_else(|| {
@@ -408,7 +408,9 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) = try_exchange_h3_pooled(pool, url, wire).await {
+                if let Some(resp) =
+                    try_exchange_h3_pooled(pool, url, wire, self.inner.timeout).await
+                {
                     return Ok(resp);
                 }
                 let cfg = self.inner.h3_client_config.as_ref().ok_or_else(|| {

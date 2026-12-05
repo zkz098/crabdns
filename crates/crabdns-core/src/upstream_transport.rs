@@ -1,5 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -13,6 +14,11 @@ use tokio_rustls::rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 
 use crate::error::{CoreError, Result};
 pub use crate::upstream_health::UpstreamStatus;
+use crate::upstream_mux_pool::{
+    CONN_POOL_IDLE_TTL, CONN_POOL_MAX_IDLE, MuxCheckoutGuard, QUIC_KEEP_ALIVE_INTERVAL,
+    pooled_attempt_timeout,
+};
+pub(crate) use crate::upstream_mux_pool::{H3Session, MuxConnPool};
 
 #[derive(Debug, Clone)]
 pub enum UpstreamEndpoint {
@@ -143,8 +149,6 @@ pub(crate) fn parse_h3_url(rest: &str) -> Result<(String, String, u16)> {
 }
 
 const UDP_SOCKET_POOL_MAX_IDLE: usize = 128;
-const CONN_POOL_MAX_IDLE: usize = 32;
-const CONN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_POOLED_RETRIES: usize = 2;
 const MAX_DOH_RESPONSE_BYTES: usize = 65_535;
 
@@ -431,6 +435,7 @@ fn build_quic_client_config(alpn: &[u8], proto_name: &str) -> Result<quinn::Clie
     if let Ok(idle) = quinn::IdleTimeout::try_from(CONN_POOL_IDLE_TTL) {
         transport.max_idle_timeout(Some(idle));
     }
+    transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
     client_cfg.transport_config(Arc::new(transport));
     Ok(client_cfg)
 }
@@ -475,18 +480,26 @@ async fn doq_roundtrip(conn: &quinn::Connection, query_wire: &[u8]) -> Result<Ve
 }
 
 pub(crate) async fn try_exchange_doq_pooled(
-    pool: &ConnPool<quinn::Connection>,
+    pool: &MuxConnPool<quinn::Connection>,
     query_wire: &[u8],
+    timeout: Duration,
 ) -> Option<Vec<u8>> {
+    let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
-        let conn = pool.pop_fresh()?;
-        if conn.close_reason().is_some() {
-            continue;
-        }
-        // Re-insert immediately so concurrent queries multiplex over the same QUIC connection.
-        pool.put(conn.clone());
-        if let Ok(resp) = doq_roundtrip(&conn, query_wire).await {
-            return Some(resp);
+        let (id, conn) = pool.checkout()?;
+        let mut guard = MuxCheckoutGuard::new(pool, id);
+        match tokio::time::timeout(attempt_timeout, doq_roundtrip(&conn, query_wire)).await {
+            Ok(Ok(resp)) => {
+                guard.mark_ok();
+                return Some(resp);
+            }
+            Ok(Err(_)) => {
+                // `guard` drops and evicts the failed connection; try another if available.
+            }
+            Err(_) => {
+                // `guard` drops and evicts the stalled connection; rebuild immediately.
+                return None;
+            }
         }
     }
     None
@@ -495,7 +508,7 @@ pub(crate) async fn try_exchange_doq_pooled(
 pub(crate) async fn exchange_doq_addrs(
     client_config: &quinn::ClientConfig,
     addrs: &[SocketAddr],
-    pool: &ConnPool<quinn::Connection>,
+    pool: &MuxConnPool<quinn::Connection>,
     server_name: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
@@ -512,7 +525,7 @@ pub(crate) async fn exchange_doq_addrs(
 async fn exchange_doq_one(
     client_config: &quinn::ClientConfig,
     addr: SocketAddr,
-    pool: &ConnPool<quinn::Connection>,
+    pool: &MuxConnPool<quinn::Connection>,
     server_name: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
@@ -534,12 +547,6 @@ async fn exchange_doq_one(
     let resp = doq_roundtrip(&conn, query_wire).await?;
     pool.put(conn);
     Ok(resp)
-}
-
-#[derive(Clone)]
-pub(crate) struct H3Session {
-    conn: quinn::Connection,
-    send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
 }
 
 async fn h3_roundtrip(
@@ -602,19 +609,32 @@ async fn h3_roundtrip(
 }
 
 pub(crate) async fn try_exchange_h3_pooled(
-    pool: &ConnPool<H3Session>,
+    pool: &MuxConnPool<H3Session>,
     uri: &str,
     query_wire: &[u8],
+    timeout: Duration,
 ) -> Option<Vec<u8>> {
+    let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
-        let mut session = pool.pop_fresh()?;
-        if session.conn.close_reason().is_some() {
-            continue;
-        }
-        // Re-insert immediately so concurrent queries multiplex over the same H3 connection.
-        pool.put(session.clone());
-        if let Ok(resp) = h3_roundtrip(&mut session.send_request, uri, query_wire).await {
-            return Some(resp);
+        let (id, mut session) = pool.checkout()?;
+        let mut guard = MuxCheckoutGuard::new(pool, id);
+        match tokio::time::timeout(
+            attempt_timeout,
+            h3_roundtrip(&mut session.send_request, uri, query_wire),
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                guard.mark_ok();
+                return Some(resp);
+            }
+            Ok(Err(_)) => {
+                // `guard` drops and evicts the failed session; try another if available.
+            }
+            Err(_) => {
+                // `guard` drops and evicts the stalled session; rebuild immediately.
+                return None;
+            }
         }
     }
     None
@@ -623,7 +643,7 @@ pub(crate) async fn try_exchange_h3_pooled(
 pub(crate) async fn exchange_h3_addrs(
     client_config: &quinn::ClientConfig,
     addrs: &[SocketAddr],
-    pool: &ConnPool<H3Session>,
+    pool: &MuxConnPool<H3Session>,
     server_name: &str,
     uri: &str,
     query_wire: &[u8],
@@ -641,7 +661,7 @@ pub(crate) async fn exchange_h3_addrs(
 async fn exchange_h3_one(
     client_config: &quinn::ClientConfig,
     addr: SocketAddr,
-    pool: &ConnPool<H3Session>,
+    pool: &MuxConnPool<H3Session>,
     server_name: &str,
     uri: &str,
     query_wire: &[u8],
@@ -665,12 +685,19 @@ async fn exchange_h3_one(
     let (mut driver, mut send_request) = h3::client::new(h3_conn)
         .await
         .map_err(|e| CoreError::Upstream(format!("DoH3 client init failed: {e}")))?;
+    let driver_closed = Arc::new(AtomicBool::new(false));
+    let driver_closed_flag = Arc::clone(&driver_closed);
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        driver_closed_flag.store(true, Ordering::Release);
     });
 
     let resp = h3_roundtrip(&mut send_request, uri, query_wire).await?;
-    pool.put(H3Session { conn, send_request });
+    pool.put(H3Session {
+        conn,
+        send_request,
+        driver_closed,
+    });
     Ok(resp)
 }
 

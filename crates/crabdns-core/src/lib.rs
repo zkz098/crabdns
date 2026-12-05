@@ -48,6 +48,7 @@ pub mod upstream;
 mod upstream_bootstrap;
 pub mod upstream_groups;
 mod upstream_health;
+mod upstream_mux_pool;
 pub mod upstream_probe;
 mod upstream_probe_wire;
 mod upstream_proxy;
