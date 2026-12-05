@@ -45,6 +45,7 @@ mod split_dns_exec;
 mod split_dns_trie;
 pub mod svcb;
 pub mod upstream;
+mod upstream_bootstrap;
 pub mod upstream_groups;
 mod upstream_health;
 pub mod upstream_probe;

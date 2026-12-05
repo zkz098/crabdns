@@ -396,17 +396,6 @@ pub(crate) fn extract_domain_host(spec: &str) -> Option<String> {
     }
 }
 
-fn parse_bootstrap_socket_addr(spec: &str) -> Option<SocketAddr> {
-    let trimmed = spec.trim();
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Some(addr);
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, 53));
-    }
-    None
-}
-
 pub(crate) async fn check_bootstrap_dns(
     upstreams: &[String],
     bootstrap_dns: &[String],
@@ -438,8 +427,23 @@ pub(crate) async fn check_bootstrap_dns(
         };
     };
 
-    let Some(target) = parse_bootstrap_socket_addr(first_bootstrap) else {
-        return DiagnosticItem {
+    match crabdns_core::upstream::probe_bootstrap_dns(
+        first_bootstrap,
+        &host,
+        BOOTSTRAP_PROBE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(ms) => DiagnosticItem {
+            id: "bootstrap_dns".to_string(),
+            category: DiagnosticCategory::Upstream,
+            status: DiagnosticStatus::Ok,
+            summary: format!("{first_bootstrap} reachable ({ms} ms)"),
+            detail: Some(format!("Resolved {host}")),
+            hint: None,
+            action_tab: None,
+        },
+        Err(crabdns_core::CoreError::Config(_)) => DiagnosticItem {
             id: "bootstrap_dns".to_string(),
             category: DiagnosticCategory::Upstream,
             status: DiagnosticStatus::Warn,
@@ -447,29 +451,16 @@ pub(crate) async fn check_bootstrap_dns(
             detail: None,
             hint: Some("Use an IPv4/IPv6 address for bootstrap_dns.".to_string()),
             action_tab: Some("settings".to_string()),
-        };
-    };
-
-    if let Some(ms) = probe_udp_once(target, 0xC200, &host, BOOTSTRAP_PROBE_TIMEOUT).await {
-        DiagnosticItem {
-            id: "bootstrap_dns".to_string(),
-            category: DiagnosticCategory::Upstream,
-            status: DiagnosticStatus::Ok,
-            summary: format!("{target} reachable ({ms} ms)"),
-            detail: Some(format!("Resolved {host}")),
-            hint: None,
-            action_tab: None,
-        }
-    } else {
-        DiagnosticItem {
+        },
+        Err(_) => DiagnosticItem {
             id: "bootstrap_dns".to_string(),
             category: DiagnosticCategory::Upstream,
             status: DiagnosticStatus::Error,
-            summary: format!("{target} unreachable"),
+            summary: format!("{first_bootstrap} unreachable"),
             detail: Some(format!("Failed to resolve {host} via bootstrap DNS")),
             hint: Some("Verify network reachability to bootstrap_dns.".to_string()),
             action_tab: Some("settings".to_string()),
-        }
+        },
     }
 }
 

@@ -3,7 +3,11 @@ use crate::upstream_health::{
     UNHEALTHY_BASE_COOLDOWN_MS, UNHEALTHY_FAILURE_THRESHOLD, UNHEALTHY_MAX_COOLDOWN_MS,
     compute_backoff_cooldown_ms,
 };
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::rr::{Name, RData, RecordType};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU32;
+use tokio::net::UdpSocket;
 
 #[test]
 fn test_parse_upstream_specs() {
@@ -80,6 +84,14 @@ fn test_bootstrap_endpoint_validation() {
                 "udp://8.8.8.8:53".to_string(),
                 "tcp://9.9.9.9:53".to_string(),
                 "[2606:4700:4700::1111]:53".to_string(),
+                "tls://1.1.1.1".to_string(),
+                "tls://[2606:4700:4700::1111]:853".to_string(),
+                "https://1.1.1.1/dns-query".to_string(),
+                "https://[2606:4700:4700::1111]/dns-query".to_string(),
+                "quic://1.1.1.1".to_string(),
+                "quic://[2606:4700:4700::1111]:853".to_string(),
+                "h3://1.1.1.1/dns-query".to_string(),
+                "h3://[2606:4700:4700::1111]:443/dns-query".to_string(),
             ],
             Duration::from_millis(500),
         )
@@ -90,6 +102,9 @@ fn test_bootstrap_endpoint_validation() {
         "dns.google",
         "tls://dns.google",
         "https://dns.google/dns-query",
+        "quic://dns.google",
+        "h3://dns.google/dns-query",
+        "http://1.1.1.1/dns-query",
     ] {
         assert!(
             BootstrapResolver::new(&[invalid.to_string()], Duration::from_millis(500)).is_err(),
