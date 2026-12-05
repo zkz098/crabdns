@@ -25,3 +25,10 @@ path = "fuzz_targets/fuzz_dns_packet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_local_root"
+path = "fuzz_targets/fuzz_local_root.rs"
+test = false
+doc = false
+bench = false
