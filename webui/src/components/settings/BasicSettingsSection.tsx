@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { t } from "../../i18n";
 import type { BlockMode } from "../../types/BlockMode";
 import type { LocalRootStats } from "../../types/LocalRootStats";
@@ -7,6 +7,7 @@ import type { RecursiveQnameMinimization } from "../../types/RecursiveQnameMinim
 import type { RecursiveStatsResponse } from "../../types/RecursiveStatsResponse";
 import type { RootProbeReport } from "../../types/RootProbeReport";
 import type { RootServerProbeResult } from "../../types/RootServerProbeResult";
+import type { RootZoneDownloadProgress } from "../../types/RootZoneDownloadProgress";
 import type { UpstreamStrategy } from "../../types/UpstreamStrategy";
 import { InfoTooltip } from "../InfoTooltip";
 import { SelectMenu, type SelectOption } from "../SelectMenu";
@@ -50,7 +51,40 @@ export function BasicSettingsSection(props: SettingsViewProps) {
   const [rootProbeError, setRootProbeError] = createSignal("");
   const [refreshingRootZone, setRefreshingRootZone] = createSignal(false);
   const [rootRefreshStatus, setRootRefreshStatus] = createSignal("");
+  const [rootZoneProgress, setRootZoneProgress] = createSignal<RootZoneDownloadProgress | null>(
+    null,
+  );
   const [recursiveStats, setRecursiveStats] = createSignal<RecursiveStatsResponse | null>(null);
+
+  let rootProgressTimer: ReturnType<typeof setInterval> | undefined;
+
+  function stopRootProgressPolling() {
+    if (rootProgressTimer !== undefined) {
+      clearInterval(rootProgressTimer);
+      rootProgressTimer = undefined;
+    }
+  }
+
+  onCleanup(stopRootProgressPolling);
+
+  async function pollRootZoneProgress() {
+    try {
+      const res = await fetch("/api/recursive/root-zone/progress", { cache: "no-store" });
+      if (res.ok) {
+        const data: RootZoneDownloadProgress = await res.json();
+        setRootZoneProgress(data);
+      }
+    } catch {
+      // ignore transient poll errors
+    }
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes >= 1024 * 1024) {
+      return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    }
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
 
   async function fetchRecursiveStats() {
     try {
@@ -71,6 +105,15 @@ export function BasicSettingsSection(props: SettingsViewProps) {
   async function handleRefreshRootZone() {
     setRefreshingRootZone(true);
     setRootRefreshStatus("");
+    setRootZoneProgress({
+      in_progress: true,
+      downloaded_bytes: 0,
+      total_bytes: null,
+      attempt: 1,
+      max_attempts: 3,
+    });
+    stopRootProgressPolling();
+    rootProgressTimer = setInterval(() => void pollRootZoneProgress(), 250);
     try {
       const res = await fetch("/api/recursive/root-zone/refresh", { method: "POST" });
       if (!res.ok) {
@@ -84,6 +127,8 @@ export function BasicSettingsSection(props: SettingsViewProps) {
     } catch (err) {
       setRootRefreshStatus(err instanceof Error ? err.message : String(err));
     } finally {
+      stopRootProgressPolling();
+      setRootZoneProgress(null);
       setRefreshingRootZone(false);
     }
   }
@@ -501,6 +546,58 @@ export function BasicSettingsSection(props: SettingsViewProps) {
               )}
             </Show>
           </div>
+
+          <Show when={refreshingRootZone() && rootZoneProgress()}>
+            {(prog) => {
+              const progressPercent = (): number | null => {
+                const p = prog();
+                if (!p.total_bytes || p.total_bytes <= 0 || p.downloaded_bytes > p.total_bytes) {
+                  return null;
+                }
+                return Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100));
+              };
+              return (
+                <div class="rounded-md border border-[#eaeaea] dark:border-[#222222] bg-[#fafafa] dark:bg-[#0a0a0a] p-2.5 space-y-1.5 text-xs">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5 min-w-0 font-medium text-[#171717] dark:text-[#ededed]">
+                      <span class="i-ri-loader-4-line animate-spin text-sm shrink-0" />
+                      <span class="truncate">{t("settingsRecursiveRootDownloading")}</span>
+                      <Show when={prog().attempt > 1}>
+                        <span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#f4f4f5] dark:bg-[#171717] text-[#52525b] dark:text-[#a1a1aa] border border-[#eaeaea] dark:border-[#262626] shrink-0">
+                          {t("settingsRecursiveRootAttempt")} {prog().attempt}/{prog().max_attempts}
+                        </span>
+                      </Show>
+                    </div>
+                    <span class="font-mono text-[11px] text-[#666666] dark:text-[#a1a1aa] tabular-nums shrink-0">
+                      {prog().downloaded_bytes > 0 ? formatBytes(prog().downloaded_bytes) : "0 KB"}
+                      <Show when={progressPercent() !== null && prog().total_bytes}>
+                        {` / ${formatBytes(prog().total_bytes!)} (${progressPercent()}%)`}
+                      </Show>
+                    </span>
+                  </div>
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={progressPercent() ?? undefined}
+                    class="h-1.5 w-full rounded-full overflow-hidden bg-[#eaeaea] dark:bg-[#262626]"
+                  >
+                    <Show
+                      when={progressPercent() !== null}
+                      fallback={
+                        <div class="h-full w-1/3 rounded-full bg-[#171717] dark:bg-[#ededed] animate-pulse" />
+                      }
+                    >
+                      <div
+                        class="h-full rounded-full transition-all duration-200 ease-out bg-[#171717] dark:bg-[#ededed]"
+                        style={{ width: `${progressPercent()}%` }}
+                      />
+                    </Show>
+                  </div>
+                </div>
+              );
+            }}
+          </Show>
 
           {/* Root Server Reachability & Latency Test */}
           <div class="border-t border-[#eaeaea] dark:border-[#262626] pt-3 space-y-2.5">

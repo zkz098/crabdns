@@ -769,6 +769,8 @@ const en = {
   settingsRecursiveRootUrlLabel: "Custom Root Zone URL (optional)",
   settingsRecursiveRefreshRootBtn: "Refresh Root Zone",
   settingsRecursiveRefreshingRoot: "Refreshing...",
+  settingsRecursiveRootDownloading: "Downloading root.zone",
+  settingsRecursiveRootAttempt: "Attempt",
   settingsRecursiveStatsBtn: "Refresh Stats",
   settingsCardCacheTitle: "DNS Cache Acceleration",
   settingsCardCacheDesc:
@@ -1632,6 +1634,8 @@ const zhCN: Record<TranslationKey, string> = {
   settingsRecursiveRootUrlLabel: "自定义根区 URL（可选）",
   settingsRecursiveRefreshRootBtn: "立即刷新根区",
   settingsRecursiveRefreshingRoot: "正在刷新根区...",
+  settingsRecursiveRootDownloading: "正在下载 root.zone",
+  settingsRecursiveRootAttempt: "重试",
   settingsRecursiveStatsBtn: "刷新统计",
   settingsCardCacheTitle: "DNS 缓存加速",
   settingsCardCacheDesc: "调整内存缓存容量、TTL 范围、乐观刷新、热点预取及磁盘持久化策略。",

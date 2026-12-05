@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDateTime;
@@ -525,73 +524,12 @@ fn add_matching_rrsigs(resp: &mut Message, rrsigs: &[Record], covered: RecordTyp
     }
 }
 
-/// Fetches the root zone over HTTPS from `url`, validates it by parsing, and
-/// atomically writes it to `cache_path`.
-pub async fn fetch_and_store_root_zone(url: &str, cache_path: &Path) -> Result<Arc<LocalRootZone>> {
-    fetch_and_store_root_zone_with_bootstrap(url, cache_path, &[]).await
-}
-
-/// Fetches the root zone over HTTPS using `bootstrap_dns` (falling back to public
-/// bootstrap IPs when empty) to avoid self-referential DNS loops when system DNS
-/// points to `CrabDNS` itself.
-pub async fn fetch_and_store_root_zone_with_bootstrap(
-    url: &str,
-    cache_path: &Path,
-    bootstrap_dns: &[String],
-) -> Result<Arc<LocalRootZone>> {
-    let fallback_specs = [
-        "1.1.1.1".to_string(),
-        "8.8.8.8".to_string(),
-        "223.5.5.5".to_string(),
-    ];
-    let specs = if bootstrap_dns.is_empty() {
-        &fallback_specs[..]
-    } else {
-        bootstrap_dns
-    };
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(concat!("CrabDNS/", env!("CARGO_PKG_VERSION")));
-    if let Ok(resolver) =
-        crate::upstream::BootstrapResolver::new(specs, std::time::Duration::from_secs(5))
-        && !resolver.is_empty()
-    {
-        builder = builder.dns_resolver(Arc::new(resolver));
-    }
-    let client = builder
-        .build()
-        .map_err(|e| CoreError::Upstream(format!("failed to build HTTP client: {e}")))?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("failed to download root zone: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(CoreError::Upstream(format!(
-            "root zone download returned HTTP {}",
-            resp.status()
-        )));
-    }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("failed to read root zone body: {e}")))?;
-    let parsed = Arc::new(LocalRootZone::from_zone_text(&body)?);
-    if parsed.root_soa.is_none() || parsed.known_tlds.len() < 100 {
-        return Err(CoreError::Config(
-            "downloaded root zone failed sanity check (missing SOA or insufficient TLDs)"
-                .to_string(),
-        ));
-    }
-    if let Some(parent) = cache_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = cache_path.with_extension("zone.tmp");
-    if std::fs::write(&tmp, &body).is_ok() {
-        let _ = std::fs::rename(&tmp, cache_path);
-    }
-    Ok(parsed)
-}
+#[path = "local_root_fetch.rs"]
+mod fetch;
+pub use fetch::{
+    RootZoneDownloadProgress, fetch_and_store_root_zone, fetch_and_store_root_zone_with_bootstrap,
+    fetch_and_store_root_zone_with_progress,
+};
 
 #[cfg(test)]
 mod tests {
