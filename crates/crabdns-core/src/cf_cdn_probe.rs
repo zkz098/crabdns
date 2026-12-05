@@ -48,13 +48,13 @@ pub(crate) async fn fetch_cidr_text(client: &reqwest::Client, url: &str) -> Resu
     let resp = timeout(FETCH_TIMEOUT, client.get(url).send())
         .await
         .map_err(|_| format!("fetch {url} timed out"))?
-        .map_err(|e| format!("fetch {url} failed: {e}"))?;
+        .map_err(|e| format!("fetch {url} failed: {}", crate::format_error_chain(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("fetch {url} returned HTTP {}", resp.status()));
     }
     resp.text()
         .await
-        .map_err(|e| format!("read {url} body failed: {e}"))
+        .map_err(|e| format!("read {url} body failed: {}", crate::format_error_chain(&e)))
 }
 
 pub(crate) async fn resolve_cidrs(
@@ -189,7 +189,7 @@ async fn measure_throughput(ip: IpAddr, speedtest_url: &str) -> Result<f64, Stri
     let resp = timeout(THROUGHPUT_SEND_TIMEOUT, client.get(speedtest_url).send())
         .await
         .map_err(|_| "HTTP request timed out".to_string())?
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {}", crate::format_error_chain(&e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));

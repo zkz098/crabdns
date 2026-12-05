@@ -528,13 +528,17 @@ async fn persist_config_with_history(
         let rollback_id = if confirm_timeout_secs.is_some() {
             Some(storage.record_config_snapshot(&prev, "pre_confirm")?.id)
         } else {
-            if storage.list_config_history()?.is_empty() {
-                let _ = storage.record_config_snapshot(&prev, "initial");
+            if storage.list_config_history()?.is_empty()
+                && let Err(err) = storage.record_config_snapshot(&prev, "initial")
+            {
+                tracing::warn!(error = %err, "failed to record initial config snapshot");
             }
             None
         };
         storage.save_config(&to_save.runtime)?;
-        let _ = storage.record_config_snapshot(&to_save, "settings_update");
+        if let Err(err) = storage.record_config_snapshot(&to_save, "settings_update") {
+            tracing::warn!(error = %err, "failed to record settings_update config snapshot");
+        }
         Ok(rollback_id)
     })
     .await
@@ -697,7 +701,9 @@ fn apply_pipeline_and_cache_updates(
     pipe.dnssec_validator()
         .set_auto_rollover(next.dnssec_auto_rollover);
     pipe.set_serve_stale_enabled(next.serve_stale_enabled);
-    let _ = pipe.reload_dnssec_anchors(&next.dnssec_trust_anchors, &next.dnssec_ntas);
+    if let Err(err) = pipe.reload_dnssec_anchors(&next.dnssec_trust_anchors, &next.dnssec_ntas) {
+        tracing::warn!(error = %err, "failed to reload DNSSEC anchors");
+    }
     pipe.set_hosts_enabled(next.hosts_enabled);
     pipe.set_dhcp_leases_enabled(next.dhcp_leases_enabled);
     pipe.set_dhcp_leases_forward(

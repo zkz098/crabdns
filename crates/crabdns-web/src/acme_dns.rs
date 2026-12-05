@@ -127,12 +127,19 @@ impl CloudflareDns01 {
                 .header(AUTHORIZATION, format!("Bearer {}", self.api_token))
                 .send()
                 .await
-                .map_err(|e| format!("Cloudflare zone lookup failed: {e}"))?;
+                .map_err(|e| {
+                    format!(
+                        "Cloudflare zone lookup failed: {}",
+                        crabdns_core::format_error_chain(&e)
+                    )
+                })?;
             let status = resp.status();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("Cloudflare zone response read failed: {e}"))?;
+            let bytes = resp.bytes().await.map_err(|e| {
+                format!(
+                    "Cloudflare zone response read failed: {}",
+                    crabdns_core::format_error_chain(&e)
+                )
+            })?;
             let json: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Cloudflare zone response JSON error ({status}): {e}"))?;
             if json.get("success").and_then(Value::as_bool) == Some(true)
@@ -171,12 +178,19 @@ impl CloudflareDns01 {
             .body(payload)
             .send()
             .await
-            .map_err(|e| format!("Cloudflare CreateRecord request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Cloudflare CreateRecord request failed: {}",
+                    crabdns_core::format_error_chain(&e)
+                )
+            })?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Cloudflare CreateRecord read failed: {e}"))?;
+        let bytes = resp.bytes().await.map_err(|e| {
+            format!(
+                "Cloudflare CreateRecord read failed: {}",
+                crabdns_core::format_error_chain(&e)
+            )
+        })?;
         let json: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Cloudflare CreateRecord JSON error ({status}): {e}"))?;
         if json.get("success").and_then(Value::as_bool) != Some(true) {
@@ -220,11 +234,18 @@ impl CloudflareDns01 {
             .header(AUTHORIZATION, format!("Bearer {}", self.api_token))
             .send()
             .await
-            .map_err(|e| format!("Cloudflare list TXT failed: {e}"))?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Cloudflare list TXT read failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Cloudflare list TXT failed: {}",
+                    crabdns_core::format_error_chain(&e)
+                )
+            })?;
+        let bytes = resp.bytes().await.map_err(|e| {
+            format!(
+                "Cloudflare list TXT read failed: {}",
+                crabdns_core::format_error_chain(&e)
+            )
+        })?;
         let json: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("Cloudflare list TXT JSON error: {e}"))?;
         if json.get("success").and_then(Value::as_bool) != Some(true) {
@@ -251,7 +272,12 @@ impl CloudflareDns01 {
             .header(AUTHORIZATION, format!("Bearer {}", self.api_token))
             .send()
             .await
-            .map_err(|e| format!("Cloudflare DeleteRecord request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Cloudflare DeleteRecord request failed: {}",
+                    crabdns_core::format_error_chain(&e)
+                )
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
             return Err(format!("Cloudflare DeleteRecord failed ({status})"));
@@ -362,12 +388,19 @@ impl DnspodDns01 {
             .body(payload)
             .send()
             .await
-            .map_err(|e| format!("DNSPod {action} request failed: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "DNSPod {action} request failed: {}",
+                    crabdns_core::format_error_chain(&e)
+                )
+            })?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("DNSPod {action} read failed: {e}"))?;
+        let bytes = resp.bytes().await.map_err(|e| {
+            format!(
+                "DNSPod {action} read failed: {}",
+                crabdns_core::format_error_chain(&e)
+            )
+        })?;
         let json: Value = serde_json::from_slice(&bytes)
             .map_err(|e| format!("DNSPod {action} JSON error ({status}): {e}"))?;
         let response = json

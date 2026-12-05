@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::http::StatusCode;
-use crabdns_core::DnsPipeline;
+use crabdns_core::{DnsPipeline, format_error_chain};
 use crabdns_storage::StorageEngine;
 use serde::Serialize;
 
@@ -98,7 +98,13 @@ pub fn build_subscription_http_client(allow_private: bool) -> reqwest::Client {
     if !allow_private {
         builder = builder.dns_resolver(Arc::new(SsrfSafeResolver));
     }
-    builder.build().unwrap_or_default()
+    builder.build().unwrap_or_else(|e| {
+        tracing::error!(
+            error = %format_error_chain(&e),
+            "failed to build subscription HTTP client, falling back to default"
+        );
+        reqwest::Client::new()
+    })
 }
 
 pub fn build_http_client() -> reqwest::Client {
@@ -253,19 +259,6 @@ struct AttemptError {
     message: String,
     retryable: bool,
     is_decode: bool,
-}
-
-fn format_error_chain(err: &dyn std::error::Error) -> String {
-    let mut parts = vec![err.to_string()];
-    let mut current = err.source();
-    while let Some(source) = current {
-        let msg = source.to_string();
-        if parts.last().is_none_or(|prev| prev != &msg) {
-            parts.push(msg);
-        }
-        current = source.source();
-    }
-    parts.join(": ")
 }
 
 async fn fetch_single_subscription_once<F>(

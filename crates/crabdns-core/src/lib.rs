@@ -79,7 +79,7 @@ pub use dns64::{DEFAULT_DNS64_PREFIX, Dns64Config, Dns64Prefix};
 pub use dnssec::{DnssecValidator, ValidationOutcome};
 pub use dnssec_anchors::{DnssecNta, load_trust_anchors_from_file, parse_trust_anchors};
 pub use edns::{DEFAULT_MAX_UDP_PAYLOAD, EcsConfig};
-pub use error::{CoreError, Result};
+pub use error::{CoreError, Result, format_error_chain};
 pub use filter::{FilterAction, FilterDecision, FilterEngine, FilterStats};
 pub use filter_rules::{
     DnsRewriteEntry, DnsRewriteKind, FilterQueryContext, RewriteAction, validate_dns_rewrite,

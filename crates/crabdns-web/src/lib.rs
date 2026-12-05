@@ -733,3 +733,9 @@ async fn serve_spa(uri: Uri) -> Response {
 
     (StatusCode::NOT_FOUND, "Web UI assets not built").into_response()
 }
+
+pub(crate) fn warn_err<T, E: std::fmt::Display>(res: std::result::Result<T, E>, context: &str) {
+    if let Err(err) = res {
+        tracing::warn!(error = %err, "{context}");
+    }
+}

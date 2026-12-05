@@ -142,7 +142,7 @@ async fn fetch_split_dns_conditional_attempt(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("Request failed: {e}"))?;
+        .map_err(|e| format!("Request failed: {}", crabdns_core::format_error_chain(&e)))?;
 
     let etag = header_string(&resp, ETAG);
     let last_modified = header_string(&resp, LAST_MODIFIED);

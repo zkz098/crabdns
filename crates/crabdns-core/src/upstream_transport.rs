@@ -360,7 +360,12 @@ pub(crate) async fn exchange_doh(
         .body(query_wire.to_vec())
         .send()
         .await
-        .map_err(|e| CoreError::Upstream(format!("DoH request failed: {e}")))?;
+        .map_err(|e| {
+            CoreError::Upstream(format!(
+                "DoH request failed: {}",
+                crate::format_error_chain(&e)
+            ))
+        })?;
 
     if !resp.status().is_success() {
         return Err(CoreError::Upstream(format!(
@@ -381,11 +386,12 @@ pub(crate) async fn exchange_doh(
             .unwrap_or(0)
             .min(MAX_DOH_RESPONSE_BYTES),
     );
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("DoH body read failed: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        CoreError::Upstream(format!(
+            "DoH body read failed: {}",
+            crate::format_error_chain(&e)
+        ))
+    })? {
         if out.len().saturating_add(chunk.len()) > MAX_DOH_RESPONSE_BYTES {
             return Err(CoreError::Upstream(format!(
                 "DoH response exceeds {MAX_DOH_RESPONSE_BYTES} bytes limit"

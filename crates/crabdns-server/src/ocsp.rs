@@ -217,7 +217,11 @@ pub enum OcspFetchError {
 impl fmt::Display for OcspFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Http(err) => write!(f, "HTTP request failed: {err}"),
+            Self::Http(err) => write!(
+                f,
+                "HTTP request failed: {}",
+                crabdns_core::format_error_chain(err)
+            ),
             Self::UnexpectedStatus(status) => write!(f, "unexpected OCSP HTTP status {status}"),
             Self::ResponseTooLarge => write!(f, "OCSP response exceeded maximum size"),
             Self::InvalidResponse => write!(f, "invalid or unsuccessful OCSP DER response"),

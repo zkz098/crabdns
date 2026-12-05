@@ -453,7 +453,7 @@ where
         (
             CoreError::Upstream(format!(
                 "failed to download root zone: {}",
-                format_error_chain(&e)
+                crate::format_error_chain(&e)
             )),
             false,
         )
@@ -479,7 +479,7 @@ where
         (
             CoreError::Upstream(format!(
                 "failed to read root zone body: {}",
-                format_error_chain(&e)
+                crate::format_error_chain(&e)
             )),
             is_decode,
         )
@@ -506,14 +506,4 @@ where
             false,
         )
     })
-}
-
-fn format_error_chain(err: &dyn std::error::Error) -> String {
-    let mut parts = vec![err.to_string()];
-    let mut current = err.source();
-    while let Some(source) = current {
-        parts.push(source.to_string());
-        current = source.source();
-    }
-    parts.join(": ")
 }

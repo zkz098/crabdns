@@ -87,16 +87,24 @@ impl StorageEngine {
         })?;
 
         let persisted = match meta.get(KEY_COUNTERS)? {
-            Some(bytes) => serde_json::from_slice::<PersistedCounters>(&bytes).unwrap_or_default(),
+            Some(bytes) => match serde_json::from_slice::<PersistedCounters>(&bytes) {
+                Ok(counters) => counters,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decode persisted counters, resetting to default");
+                    PersistedCounters::default()
+                }
+            },
             None => PersistedCounters::default(),
         };
 
         let restored_buckets = match meta.get(KEY_TIMESERIES)? {
-            Some(bytes) => serde_json::from_slice::<Vec<TimeSeriesPoint>>(&bytes)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| (p.timestamp_ms, p))
-                .collect(),
+            Some(bytes) => match serde_json::from_slice::<Vec<TimeSeriesPoint>>(&bytes) {
+                Ok(points) => points.into_iter().map(|p| (p.timestamp_ms, p)).collect(),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to decode persisted timeseries, resetting to empty");
+                    HashMap::new()
+                }
+            },
             None => HashMap::new(),
         };
 

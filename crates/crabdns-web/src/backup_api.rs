@@ -7,21 +7,21 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use crabdns_core::acl::parse_cidr_list;
 use crabdns_core::{
-    AccessController, ClientGroup, ClientProfile, ClientRegistry, Config, DdrConfig,
-    DhcpLeaseTable, DnsRewriteEntry, EcsConfig, FilterEngine, HostsTable, PrivatePtrRouter,
-    SplitDnsRule, SplitUpstreamRouter, UpstreamGroup, UpstreamGroupRegistry, UpstreamPool,
+    AccessController, ClientGroup, ClientProfile, ClientRegistry, Config, DhcpLeaseTable,
+    DnsRewriteEntry, EcsConfig, FilterEngine, HostsTable, PrivatePtrRouter, SplitDnsRule,
+    SplitUpstreamRouter, UpstreamGroup, UpstreamGroupRegistry, UpstreamPool,
     validate_client_identifier, validate_dns_rewrite,
 };
 use crabdns_storage::FilterSubscription;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::RouterState;
 use crate::config_api::{ConfigResponse, ConfigUpdatePayload};
 use crate::config_helpers::config_to_update_payload;
 use crate::subscriptions::{
     ApiError, rebuild_filter_engine_async, validate_subscription_url_with_policy,
 };
+use crate::{RouterState, warn_err};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -527,15 +527,7 @@ fn apply_acme_and_storage_flags(next: &mut Config, current: &Config, payload: Co
     }
 }
 
-pub(crate) struct CompiledRuntime {
-    acl: AccessController,
-    ecs: EcsConfig,
-    upstream: UpstreamPool,
-    upstream_groups: UpstreamGroupRegistry,
-    split_dns: SplitUpstreamRouter,
-    private_ptr: PrivatePtrRouter,
-    clients: ClientRegistry,
-}
+pub(crate) use crate::config_helpers::CompiledRuntime;
 
 pub(crate) fn compile_runtime_components(
     next: &Config,
@@ -608,89 +600,7 @@ pub(crate) fn compile_runtime_components(
     })
 }
 
-pub(crate) fn apply_compiled_to_pipeline(
-    state: &RouterState,
-    current: &Config,
-    next: &Config,
-    compiled: CompiledRuntime,
-    hosts_table_opt: Option<HostsTable>,
-    dhcp_table_opt: Option<DhcpLeaseTable>,
-) {
-    let pipe = &state.app.pipeline;
-    pipe.swap_acl(compiled.acl);
-    pipe.swap_ecs(compiled.ecs);
-    pipe.swap_upstream(compiled.upstream);
-    pipe.swap_upstream_groups(compiled.upstream_groups);
-    pipe.set_split_dns_before_client_upstreams(next.split_dns_before_client_upstreams);
-    pipe.swap_split_dns(compiled.split_dns);
-    pipe.swap_private_ptr(compiled.private_ptr);
-    pipe.swap_clients(compiled.clients);
-    if let Some(table) = hosts_table_opt {
-        pipe.reload_hosts_table(table);
-    }
-    if let Some(dhcp_table) = dhcp_table_opt {
-        pipe.reload_dhcp_leases_table(dhcp_table);
-    }
-    pipe.set_block_mode(next.block_mode);
-    pipe.set_cname_cloaking(next.cname_cloaking_blocking);
-    pipe.set_dnssec_enabled(next.dnssec_enabled);
-    pipe.dnssec_validator()
-        .set_strict_clock(next.dnssec_strict_clock);
-    pipe.dnssec_validator()
-        .set_auto_rollover(next.dnssec_auto_rollover);
-    pipe.set_serve_stale_enabled(next.serve_stale_enabled);
-    let _ = pipe.reload_dnssec_anchors(&next.dnssec_trust_anchors, &next.dnssec_ntas);
-    pipe.set_hosts_enabled(next.hosts_enabled);
-    pipe.set_dhcp_leases_enabled(next.dhcp_leases_enabled);
-    pipe.set_dhcp_leases_forward(
-        next.dhcp_leases_forward_enabled,
-        next.dhcp_leases_domain.clone(),
-    );
-    pipe.set_mdns_enabled(next.mdns_enabled);
-    pipe.set_llmnr_enabled(next.llmnr_enabled);
-    pipe.set_dns_rebinding_protection(next.dns_rebinding_protection);
-    pipe.set_block_any_queries(next.block_any_queries);
-    pipe.set_block_local_domains(next.block_local_domains);
-    pipe.set_suppress_local_domain_logs(next.suppress_local_domain_logs);
-    pipe.set_rdns_enabled(next.rdns_enabled);
-    pipe.set_safesearch(next.safesearch.clone());
-    pipe.set_blocked_services(next.blocked_services.clone());
-    if let Err(err) = pipe.set_recursive_for_config(next) {
-        tracing::warn!(error = %err, "failed to apply recursive resolver config from backup");
-    }
-    let _ = pipe.reload_dns64(next.dns64_enabled, &next.dns64_prefixes);
-    pipe.set_svcb_sanitization(next.svcb_strip_ech, next.svcb_strip_hints);
-    pipe.reload_cf_cdn(next.cf_cdn.clone());
-    pipe.set_ede_enabled(next.ede_enabled);
-    let _ = pipe.reload_trusted_forwarders(&next.trusted_forwarders);
-    pipe.set_dns_cookies(next.dns_cookies_enabled, next.dns_cookies_require_valid);
-    pipe.set_max_udp_payload_size(next.max_udp_payload_size);
-    pipe.set_rrl(crabdns_core::RrlConfig {
-        enabled: next.rrl_enabled,
-        responses_per_second: next.rrl_responses_per_second,
-        slip: next.rrl_slip,
-        window_secs: next.rrl_window_secs,
-    });
-    pipe.reload_ddr(DdrConfig {
-        enabled: next.ddr_enabled,
-        hostname: next.ddr_hostname.clone(),
-        dot_port: current.bootstrap.listen_dot.map(|a| a.port()),
-        doq_port: current.bootstrap.listen_doq.map(|a| a.port()),
-        doh_enabled: next.doh_enabled,
-        doh_port: current
-            .bootstrap
-            .listen_web_tls
-            .map(|a| a.port())
-            .or(Some(current.bootstrap.listen_web.port())),
-    });
-    pipe.reload_cache_with_options(
-        next.cache_size,
-        next.optimistic_cache,
-        next.cache_min_ttl_secs,
-        next.cache_max_ttl_secs,
-        next.cache_prefetch_enabled,
-    );
-}
+pub(crate) use crate::config_helpers::apply_compiled_to_pipeline;
 
 pub async fn import_backup(
     State(state): State<RouterState>,
@@ -760,7 +670,10 @@ pub async fn import_backup(
     let (custom_rules, custom_rules_enabled) = (backup.custom_rules, backup.custom_rules_enabled);
     tokio::task::spawn_blocking(move || -> crabdns_storage::Result<()> {
         storage.save_config(&to_save_cfg.runtime)?;
-        let _ = storage.record_config_snapshot(&to_save_cfg, "backup_import");
+        warn_err(
+            storage.record_config_snapshot(&to_save_cfg, "backup_import"),
+            "backup snapshot",
+        );
         storage.save_custom_rules(&custom_rules)?;
         storage.save_custom_rules_enabled(custom_rules_enabled)?;
         storage.clear_subscription_contents()?;

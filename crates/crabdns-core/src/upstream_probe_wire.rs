@@ -389,7 +389,12 @@ async fn probe_doh(
         .body(query_wire.to_vec())
         .send()
         .await
-        .map_err(|e| CoreError::Upstream(format!("DoH request failed: {e}")))?;
+        .map_err(|e| {
+            CoreError::Upstream(format!(
+                "DoH request failed: {}",
+                crate::format_error_chain(&e)
+            ))
+        })?;
 
     if !resp.status().is_success() {
         return Err(CoreError::Upstream(format!(
@@ -414,10 +419,12 @@ async fn probe_doh(
         _ => None,
     };
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| CoreError::Upstream(format!("DoH body read failed: {e}")))?;
+    let bytes = resp.bytes().await.map_err(|e| {
+        CoreError::Upstream(format!(
+            "DoH body read failed: {}",
+            crate::format_error_chain(&e)
+        ))
+    })?;
     if bytes.len() > MAX_DOH_RESPONSE_BYTES {
         return Err(CoreError::Protocol(
             "DoH response exceeds maximum DNS message size".to_string(),
