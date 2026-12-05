@@ -13,11 +13,8 @@ use hickory_resolver::config::{
     OpportunisticEncryption, OpportunisticEncryptionConfig, OpportunisticEncryptionPersistence,
     ResolverOpts,
 };
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::recursor::{
-    DnssecConfig, DnssecPolicy, QNameMinimization, Recursor, RecursorError, RecursorOptions,
-};
+use hickory_resolver::recursor::{QNameMinimization, RecursorError, RecursorOptions};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -320,7 +317,11 @@ fn parse_ip_nets(raw: &[String], label: &str) -> Result<Vec<IpNet>> {
     Ok(out)
 }
 
-fn build_root_hints(config: &RecursiveConfig, use_v4: bool, use_v6: bool) -> Result<Vec<IpAddr>> {
+pub(super) fn build_root_hints(
+    config: &RecursiveConfig,
+    use_v4: bool,
+    use_v6: bool,
+) -> Result<Vec<IpAddr>> {
     if let Some(custom_hints) = config.custom_root_hints.as_ref().filter(|v| !v.is_empty()) {
         let mut ips = Vec::with_capacity(custom_hints.len());
         for entry in custom_hints {
@@ -356,7 +357,7 @@ fn build_root_hints(config: &RecursiveConfig, use_v4: bool, use_v6: bool) -> Res
     Ok(ips)
 }
 
-fn build_recursor_options(
+pub(super) fn build_recursor_options(
     config: &RecursiveConfig,
     use_v4: bool,
     use_v6: bool,
@@ -503,15 +504,20 @@ fn build_negative_response(
 
 pub const RECURSIVE_UPSTREAM_LABEL: &str = "recursive://builtin";
 
+#[path = "recursor_guard.rs"]
+mod guard;
+use guard::{RecursorPair, RecursorReliabilityGuard};
+
 /// Built-in iterative DNS resolver powered by `hickory_resolver::recursor::Recursor`.
 pub struct BuiltinRecursor {
-    validating: Option<Recursor<TokioRuntimeProvider>>,
-    non_validating: Recursor<TokioRuntimeProvider>,
+    primary: RecursorPair,
+    v4_fallback: Option<RecursorPair>,
     timeout: Duration,
     dnssec_validate: bool,
     ipv6_active: bool,
     ntas: Arc<NtaList>,
     stats: RecursorCounters,
+    guard: RecursorReliabilityGuard,
 }
 
 impl BuiltinRecursor {
@@ -565,53 +571,27 @@ impl BuiltinRecursor {
         ntas: Arc<NtaList>,
         oe_state_path: Option<&PathBuf>,
     ) -> Result<Self> {
-        let (use_v4, use_v6) =
-            resolve_ip_family_flags(config.ipv6_mode.unwrap_or(RecursiveIpMode::Auto));
-        let roots = build_root_hints(config, use_v4, use_v6)?;
-        let options = build_recursor_options(config, use_v4, use_v6, oe_state_path)?;
-
-        let validating = if config.dnssec_validate {
-            let mut dnssec_cfg = DnssecConfig::default();
-            dnssec_cfg.trust_anchor = trust_anchors;
-            let rec = Recursor::new(
-                &roots,
-                DnssecPolicy::ValidateWithStaticKey(dnssec_cfg),
-                None,
-                options.clone(),
-                TokioRuntimeProvider::default(),
-            )
-            .map_err(|e| {
-                CoreError::Upstream(format!("failed to initialize validating recursor: {e}"))
-            })?;
-            Some(rec)
+        let ip_mode = config.ipv6_mode.unwrap_or(RecursiveIpMode::Auto);
+        let (use_v4, use_v6) = resolve_ip_family_flags(ip_mode);
+        let primary =
+            RecursorPair::build(config, use_v4, use_v6, trust_anchors.clone(), oe_state_path)?;
+        let auto_v6_fallback = ip_mode == RecursiveIpMode::Auto && use_v6;
+        let v4_fallback = if auto_v6_fallback {
+            RecursorPair::build(config, true, false, trust_anchors, oe_state_path).ok()
         } else {
             None
         };
-
-        let non_validating_policy = if config.dnssec_validate {
-            DnssecPolicy::ValidationDisabled
-        } else {
-            DnssecPolicy::SecurityUnaware
-        };
-        let non_validating = Recursor::new(
-            &roots,
-            non_validating_policy,
-            None,
-            options,
-            TokioRuntimeProvider::default(),
-        )
-        .map_err(|e| {
-            CoreError::Upstream(format!("failed to initialize recursive resolver: {e}"))
-        })?;
+        let has_v4_fallback = v4_fallback.is_some();
 
         Ok(Self {
-            validating,
-            non_validating,
+            primary,
+            v4_fallback,
             timeout: Duration::from_millis(timeout_ms.max(8_000)),
             dnssec_validate: config.dnssec_validate,
             ipv6_active: use_v6,
             ntas,
             stats: RecursorCounters::default(),
+            guard: RecursorReliabilityGuard::new(has_v4_fallback),
         })
     }
 
@@ -620,9 +600,9 @@ impl BuiltinRecursor {
         self.timeout
     }
 
-    /// Returns whether IPv6 root/authoritative queries are active.
+    /// Returns whether IPv6 root/authoritative queries are currently active.
     pub fn is_ipv6_active(&self) -> bool {
-        self.ipv6_active
+        self.ipv6_active && !self.guard.is_v6_suppressed()
     }
 
     /// Returns a snapshot of runtime query counters for this recursor.
@@ -635,7 +615,7 @@ impl BuiltinRecursor {
             queries_dnssec_bogus: self.stats.queries_dnssec_bogus.load(Ordering::Relaxed),
             queries_timeout: self.stats.queries_timeout.load(Ordering::Relaxed),
             queries_failed: self.stats.queries_failed.load(Ordering::Relaxed),
-            ipv6_active: self.ipv6_active,
+            ipv6_active: self.is_ipv6_active(),
         }
     }
 
@@ -656,6 +636,19 @@ impl BuiltinRecursor {
         let mut fqdn_name = question.name().clone();
         fqdn_name.set_fqdn(true);
         let fqdn_str = fqdn_name.to_ascii();
+
+        if self.guard.is_zone_open(&fqdn_str) {
+            self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
+            return Err(RecursorQueryError::Timeout);
+        }
+
+        let Some(_permit) = self.guard.acquire_permit().await else {
+            self.stats.queries_failed.fetch_add(1, Ordering::Relaxed);
+            return Err(RecursorQueryError::Upstream(
+                "recursive concurrency budget exhausted".to_string(),
+            ));
+        };
+
         let query = Query::query(fqdn_name, question.query_type());
         let want_do = has_dnssec_ok(request);
         let now_unix = SystemTime::now()
@@ -664,10 +657,12 @@ impl BuiltinRecursor {
         let skip_validation = request.checking_disabled
             || (self.dnssec_validate && self.ntas.is_covered(&fqdn_str, now_unix));
 
-        let resolver = match (&self.validating, skip_validation) {
-            (Some(v), false) => v,
-            _ => &self.non_validating,
+        let pair = if self.guard.is_v6_suppressed() {
+            self.v4_fallback.as_ref().unwrap_or(&self.primary)
+        } else {
+            &self.primary
         };
+        let resolver = pair.select(skip_validation);
 
         let Ok(res) = tokio::time::timeout(
             self.timeout,
@@ -675,12 +670,14 @@ impl BuiltinRecursor {
         )
         .await
         else {
+            self.guard.record_timeout(&fqdn_str);
             self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
             return Err(RecursorQueryError::Timeout);
         };
 
         match res {
             Ok(mut msg) => {
+                self.guard.record_success(&fqdn_str);
                 self.stats.queries_succeeded.fetch_add(1, Ordering::Relaxed);
                 msg.metadata.id = request.id;
                 msg.metadata.message_type = MessageType::Response;
@@ -698,12 +695,14 @@ impl BuiltinRecursor {
             }
             Err(err) => {
                 if err.is_nx_domain() {
+                    self.guard.record_success(&fqdn_str);
                     self.stats.queries_nxdomain.fetch_add(1, Ordering::Relaxed);
                     let wire = build_negative_response(request, ResponseCode::NXDomain, err)
                         .map_err(|e| RecursorQueryError::Protocol(e.to_string()))?;
                     return Ok((wire, RECURSIVE_UPSTREAM_LABEL.to_string()));
                 }
                 if err.is_no_records_found() {
+                    self.guard.record_success(&fqdn_str);
                     self.stats.queries_nodata.fetch_add(1, Ordering::Relaxed);
                     let wire = build_negative_response(request, ResponseCode::NoError, err)
                         .map_err(|e| RecursorQueryError::Protocol(e.to_string()))?;
@@ -716,6 +715,7 @@ impl BuiltinRecursor {
                     return Err(RecursorQueryError::DnssecBogus(err.to_string()));
                 }
                 if err.is_timeout() {
+                    self.guard.record_timeout(&fqdn_str);
                     self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
                     return Err(RecursorQueryError::Timeout);
                 }

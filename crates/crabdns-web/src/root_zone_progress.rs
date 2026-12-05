@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crabdns_core::RootZoneDownloadProgress;
+use tokio::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Default)]
 pub struct RootZoneProgressManager {
@@ -9,6 +10,7 @@ pub struct RootZoneProgressManager {
     total_bytes: AtomicU64,
     attempt: AtomicU8,
     max_attempts: AtomicU8,
+    refresh_lock: Mutex<()>,
 }
 
 pub struct RootZoneProgressGuard<'a> {
@@ -24,6 +26,10 @@ impl Drop for RootZoneProgressGuard<'_> {
 impl RootZoneProgressManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn try_lock_refresh(&self) -> Option<MutexGuard<'_, ()>> {
+        self.refresh_lock.try_lock().ok()
     }
 
     pub fn begin(&self) -> RootZoneProgressGuard<'_> {

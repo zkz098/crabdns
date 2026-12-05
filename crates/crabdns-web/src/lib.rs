@@ -543,6 +543,14 @@ async fn refresh_recursive_root_zone(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_ROOT_ZONE_URL);
+    let Some(_refresh_lock) = state.root_zone_progress.try_lock_refresh() else {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(subscriptions::ApiError {
+                error: "root zone refresh is already in progress".to_string(),
+            }),
+        ));
+    };
     let _progress_guard = state.root_zone_progress.begin();
     let progress_mgr = Arc::clone(&state.root_zone_progress);
     let zone = fetch_and_store_root_zone_with_progress(

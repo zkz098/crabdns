@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::NaiveDateTime;
 use hickory_proto::dnssec::Algorithm;
@@ -16,7 +17,14 @@ use crate::edns::has_dnssec_ok;
 use crate::error::{CoreError, Result};
 
 pub const DEFAULT_ROOT_ZONE_URL: &str = "https://www.internic.net/domain/root.zone";
+pub const FALLBACK_ROOT_ZONE_URLS: &[&str] = &[
+    DEFAULT_ROOT_ZONE_URL,
+    "https://www.iana.org/domains/root/files/root.zone",
+];
 pub const LOCAL_ROOT_UPSTREAM_LABEL: &str = "local-root://rfc8806";
+const DEFAULT_ROOT_EXPIRE_SECS: u64 = 604_800; // 7 days
+const MIN_ROOT_EXPIRE_SECS: u64 = 86_400; // 1 day
+const MAX_ROOT_EXPIRE_SECS: u64 = 30 * 86_400; // 30 days
 
 #[derive(Debug, Clone)]
 struct RootNsecEntry {
@@ -62,6 +70,8 @@ pub struct LocalRootZone {
     known_tlds: HashSet<String>,
     nsecs: Vec<RootNsecEntry>,
     counters: LocalRootCounters,
+    loaded_at: Instant,
+    expire_after: Duration,
 }
 
 impl LocalRootZone {
@@ -100,6 +110,16 @@ impl LocalRootZone {
         acc.attach_ds_rrsigs();
         let nsecs = acc.build_sorted_nsecs(nsec_by_owner);
 
+        let expire_secs = acc
+            .root_soa
+            .as_ref()
+            .and_then(|rec| match &rec.data {
+                RData::SOA(soa) => u64::try_from(soa.expire).ok(),
+                _ => None,
+            })
+            .unwrap_or(DEFAULT_ROOT_EXPIRE_SECS)
+            .clamp(MIN_ROOT_EXPIRE_SECS, MAX_ROOT_EXPIRE_SECS);
+
         Ok(Self {
             root_soa: acc.root_soa,
             root_ns: acc.root_ns,
@@ -109,15 +129,37 @@ impl LocalRootZone {
             known_tlds: acc.known_tlds,
             nsecs,
             counters: LocalRootCounters::default(),
+            loaded_at: Instant::now(),
+            expire_after: Duration::from_secs(expire_secs),
         })
     }
 
-    /// Loads a root zone from disk.
+    /// Loads a root zone from disk, rejecting files older than the zone's SOA `expire`.
     pub fn load_from_file(path: &Path) -> Result<Self> {
+        let modified_age = std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok());
         let content = std::fs::read_to_string(path).map_err(|e| {
             CoreError::Config(format!("failed to read root zone {}: {e}", path.display()))
         })?;
-        Self::from_zone_text(&content)
+        let zone = Self::from_zone_text(&content)?;
+        if let Some(age) = modified_age
+            && age > zone.expire_after
+        {
+            return Err(CoreError::Config(format!(
+                "cached root zone {} has expired ({}s > {}s)",
+                path.display(),
+                age.as_secs(),
+                zone.expire_after.as_secs()
+            )));
+        }
+        Ok(zone)
+    }
+
+    /// Returns `true` if this in-memory root zone has exceeded its SOA `expire` lifetime.
+    pub fn is_expired(&self) -> bool {
+        self.loaded_at.elapsed() > self.expire_after
     }
 
     /// Returns a snapshot of runtime counters.
@@ -137,6 +179,9 @@ impl LocalRootZone {
     /// (root apex, TLD `DS`, or RFC 8198 NSEC-synthesized `NXDOMAIN` for an
     /// unknown TLD), or `None` when normal iterative resolution should proceed.
     pub fn try_answer(&self, request: &Message) -> Option<Vec<u8>> {
+        if self.is_expired() {
+            return None;
+        }
         let question = request.queries.first()?;
         let mut qname = question.name().clone();
         qname.set_fqdn(true);

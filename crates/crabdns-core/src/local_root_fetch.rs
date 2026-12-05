@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::error::{CoreError, Result};
-use crate::local_root::LocalRootZone;
+use crate::local_root::{DEFAULT_ROOT_ZONE_URL, FALLBACK_ROOT_ZONE_URLS, LocalRootZone};
 
 /// Progress snapshot for downloading the RFC 8806 root zone file.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, TS)]
@@ -95,6 +95,29 @@ fn build_root_zone_client(bootstrap_dns: &[String]) -> Result<reqwest::Client> {
 }
 
 async fn download_root_zone_text<F>(
+    client: &reqwest::Client,
+    url: &str,
+    on_progress: &mut F,
+) -> Result<String>
+where
+    F: FnMut(RootZoneDownloadProgress),
+{
+    let candidate_urls: Vec<&str> = if url == DEFAULT_ROOT_ZONE_URL {
+        FALLBACK_ROOT_ZONE_URLS.to_vec()
+    } else {
+        vec![url]
+    };
+    let mut last_err = None;
+    for candidate in candidate_urls {
+        match download_single_url(client, candidate, on_progress).await {
+            Ok(body) => return Ok(body),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::Upstream("failed to download root zone".to_string())))
+}
+
+async fn download_single_url<F>(
     client: &reqwest::Client,
     url: &str,
     on_progress: &mut F,

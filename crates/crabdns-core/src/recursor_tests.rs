@@ -134,7 +134,7 @@ async fn test_query_message_missing_question_and_nta_wiring() {
     }];
     let recursor = BuiltinRecursor::new_with_dnssec_config(&cfg, 2000, &[], &ntas)
         .expect("recursor with NTA should initialize");
-    assert!(recursor.validating.is_some());
+    assert!(recursor.primary.validating.is_some());
     assert!(
         recursor
             .ntas
