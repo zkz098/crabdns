@@ -1,0 +1,35 @@
+; Golden snapshot modeled after InterNIC root.zone (SOA, NS, glue A/AAAA, DNSKEY 256/257, ZONEMD, CDS/CDNSKEY, NSEC/NSEC3, RRSIG, TLD DS)
+.                       86400   IN      SOA     a.root-servers.net. nstld.verisign-grs.com. 2026120500 1800 900 604800 86400
+.                       86400   IN      RRSIG   SOA 8 0 86400 20261218050000 20261205040000 8763 . AQIDBA==
+.                       518400  IN      NS      a.root-servers.net.
+.                       518400  IN      NS      b.root-servers.net.
+.                       518400  IN      RRSIG   NS 8 0 518400 20261218050000 20261205040000 8763 . AQIDBA==
+.                       172800  IN      DNSKEY  256 3 8 AwEAAd1234567890abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ==
+.                       172800  IN      DNSKEY  257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=
+.                       172800  IN      RRSIG   DNSKEY 8 0 172800 20261218050000 20261205040000 20326 . AQIDBA==
+.                       86400   IN      ZONEMD  2026120500 1 241 AABBCCDDEEFF
+.                       86400   IN      RRSIG   ZONEMD 8 0 86400 20261218050000 20261205040000 8763 . AQIDBA==
+.                       86400   IN      CDS     20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D
+.                       86400   IN      CDNSKEY 257 3 8 AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=
+.                       86400   IN      NSEC    com. NS SOA RRSIG NSEC DNSKEY ZONEMD
+.                       86400   IN      RRSIG   NSEC 8 0 86400 20261218050000 20261205040000 8763 . AQIDBA==
+a.root-servers.net.     3600000 IN      A       198.41.0.4
+a.root-servers.net.     3600000 IN      AAAA    2001:503:ba3e::2:30
+b.root-servers.net.     3600000 IN      A       170.247.170.2
+b.root-servers.net.     3600000 IN      AAAA    2801:1b8:10::b
+com.                    172800  IN      NS      a.gtld-servers.net.
+a.gtld-servers.net.     172800  IN      A       192.5.6.30
+a.gtld-servers.net.     172800  IN      AAAA    2001:503:a83e::2:30
+com.                    86400   IN      DS      19718 13 2 8ACBB0CD28F41250A80A491389424D341522D946B0DA0C0291F2D3D771D7805A
+com.                    86400   IN      RRSIG   DS 8 1 86400 20261218050000 20261205040000 8763 . AQIDBA==
+com.                    86400   IN      NSEC    net. NS DS RRSIG NSEC
+com.                    86400   IN      RRSIG   NSEC 8 1 86400 20261218050000 20261205040000 8763 . AQIDBA==
+net.                    172800  IN      NS      a.gtld-servers.net.
+net.                    86400   IN      DS      35886 13 2 7862B27F5F516EBE19680444D4CE5E762981931842C465F00236401D8BD973EE
+net.                    86400   IN      RRSIG   DS 8 1 86400 20261218050000 20261205040000 8763 . AQIDBA==
+net.                    86400   IN      NSEC    org. NS DS RRSIG NSEC
+net.                    86400   IN      RRSIG   NSEC 8 1 86400 20261218050000 20261205040000 8763 . AQIDBA==
+org.                    172800  IN      NS      a0.org.afilias-nst.info.
+a0.org.afilias-nst.info. 172800 IN      A       199.19.56.1
+org.                    86400   IN      NSEC    . NS DS RRSIG NSEC
+org.                    86400   IN      RRSIG   NSEC 8 1 86400 20261218050000 20261205040000 8763 . AQIDBA==

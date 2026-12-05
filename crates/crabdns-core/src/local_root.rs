@@ -553,6 +553,7 @@ fn is_ignored_zone_line(line: &str) -> bool {
         || rtype_str.eq_ignore_ascii_case("NSEC3")
         || rtype_str.eq_ignore_ascii_case("NSEC3PARAM")
         || rtype_str.eq_ignore_ascii_case("CDS")
+        || rtype_str.eq_ignore_ascii_case("CDNSKEY")
         || rtype_str.eq_ignore_ascii_case("KEY")
 }
 
@@ -623,6 +624,22 @@ fn decode_base64_std(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn parse_dnssec_algorithm(token: &str) -> Option<Algorithm> {
+    if let Ok(num) = token.parse::<u8>() {
+        return Some(Algorithm::from_u8(num));
+    }
+    match token.to_ascii_uppercase().as_str() {
+        "RSASHA1" => Some(Algorithm::from_u8(5)),
+        "RSASHA1-NSEC3-SHA1" => Some(Algorithm::from_u8(7)),
+        "RSASHA256" => Some(Algorithm::RSASHA256),
+        "RSASHA512" => Some(Algorithm::RSASHA512),
+        "ECDSAP256SHA256" => Some(Algorithm::ECDSAP256SHA256),
+        "ECDSAP384SHA384" => Some(Algorithm::ECDSAP384SHA384),
+        "ED25519" => Some(Algorithm::ED25519),
+        _ => None,
+    }
+}
+
 fn try_parse_dnskey_line(line: &str) -> Option<(Name, Record)> {
     let (owner, ttl, rtype_str, mut parts) = split_zone_line_header(line)?;
     if !rtype_str.eq_ignore_ascii_case("DNSKEY") {
@@ -633,8 +650,7 @@ fn try_parse_dnskey_line(line: &str) -> Option<(Name, Record)> {
     if protocol != 3 {
         return None;
     }
-    let alg_num = parts.next()?.parse::<u8>().ok()?;
-    let algorithm = Algorithm::from_u8(alg_num);
+    let algorithm = parse_dnssec_algorithm(parts.next()?)?;
     let key_b64: String = parts.collect();
     if key_b64.is_empty() {
         return None;
@@ -659,8 +675,7 @@ fn try_parse_rrsig_line(line: &str) -> Option<(Name, Record)> {
         return None;
     }
     let type_covered = parse_covered_type(parts.next()?)?;
-    let alg_num = parts.next()?.parse::<u8>().ok()?;
-    let algorithm = Algorithm::from_u8(alg_num);
+    let algorithm = parse_dnssec_algorithm(parts.next()?)?;
     let num_labels = parts.next()?.parse::<u8>().ok()?;
     let original_ttl = parse_ttl(parts.next()?).ok()?;
     let sig_expiration = parse_dnssec_timestamp(parts.next()?)?;
