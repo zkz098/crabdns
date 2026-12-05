@@ -47,6 +47,12 @@ pub struct LocalRootStats {
     pub nsec_nxdomain_hits: u64,
     pub tld_count: usize,
     pub nsec_count: usize,
+    pub soa_serial: Option<u32>,
+    #[ts(type = "number")]
+    pub age_secs: u64,
+    #[ts(type = "number")]
+    pub expires_in_secs: u64,
+    pub is_expired: bool,
 }
 
 #[derive(Debug, Default)]
@@ -287,12 +293,23 @@ impl LocalRootZone {
 
     /// Returns a snapshot of runtime counters.
     pub fn stats(&self) -> LocalRootStats {
+        let elapsed = self.loaded_at.elapsed();
+        let age_secs = elapsed.as_secs();
+        let expires_in_secs = self.expire_after.saturating_sub(elapsed).as_secs();
+        let soa_serial = self.root_soa.as_ref().and_then(|rec| match &rec.data {
+            RData::SOA(soa) => Some(soa.serial),
+            _ => None,
+        });
         LocalRootStats {
             apex_hits: self.counters.apex_hits.load(Ordering::Relaxed),
             ds_hits: self.counters.ds_hits.load(Ordering::Relaxed),
             nsec_nxdomain_hits: self.counters.nsec_nxdomain_hits.load(Ordering::Relaxed),
             tld_count: self.known_tlds.len(),
             nsec_count: self.nsecs.len(),
+            soa_serial,
+            age_secs,
+            expires_in_secs,
+            is_expired: self.is_expired(),
         }
     }
 

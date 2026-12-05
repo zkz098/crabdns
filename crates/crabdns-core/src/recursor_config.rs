@@ -235,6 +235,18 @@ pub struct RecursorStats {
     #[ts(type = "number")]
     pub queries_failed: u64,
     pub ipv6_active: bool,
+    pub v6_suppressed: bool,
+    #[ts(type = "number")]
+    pub v6_suppress_remaining_secs: u64,
+    #[ts(type = "number")]
+    pub v4_fallback_queries: u64,
+    #[ts(type = "number")]
+    pub nta_bypass_count: u64,
+    #[ts(type = "number")]
+    pub relay_fallback_triggered: u64,
+    #[ts(type = "number")]
+    pub relay_fallback_succeeded: u64,
+    pub avg_latency_ms: Option<f64>,
     pub active_inflight: usize,
     pub open_zones_count: usize,
     #[ts(type = "number")]

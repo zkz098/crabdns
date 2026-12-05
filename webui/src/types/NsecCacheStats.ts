@@ -3,4 +3,4 @@
 /**
  * Snapshot of runtime counters for [`AggressiveNsecCache`].
  */
-export type NsecCacheStats = { ingested: number, nodata_hits: number, nxdomain_hits: number, };
+export type NsecCacheStats = { ingested: number, nodata_hits: number, nxdomain_hits: number, nsec_entries: number, nsec3_zone_entries: number, zone_entries: number, };

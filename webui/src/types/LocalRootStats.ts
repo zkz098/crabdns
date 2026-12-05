@@ -3,4 +3,4 @@
 /**
  * Snapshot of runtime counters for [`LocalRootZone`].
  */
-export type LocalRootStats = { apex_hits: number, ds_hits: number, nsec_nxdomain_hits: number, tld_count: number, nsec_count: number, };
+export type LocalRootStats = { apex_hits: number, ds_hits: number, nsec_nxdomain_hits: number, tld_count: number, nsec_count: number, soa_serial: number | null, age_secs: number, expires_in_secs: number, is_expired: boolean, };

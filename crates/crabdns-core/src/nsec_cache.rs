@@ -37,6 +37,12 @@ pub struct NsecCacheStats {
     pub nodata_hits: u64,
     #[ts(type = "number")]
     pub nxdomain_hits: u64,
+    #[ts(type = "number")]
+    pub nsec_entries: u64,
+    #[ts(type = "number")]
+    pub nsec3_zone_entries: u64,
+    #[ts(type = "number")]
+    pub zone_entries: u64,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +102,9 @@ impl AggressiveNsecCache {
             ingested: self.counters.ingested.load(Ordering::Relaxed),
             nodata_hits: self.counters.nodata_hits.load(Ordering::Relaxed),
             nxdomain_hits: self.counters.nxdomain_hits.load(Ordering::Relaxed),
+            nsec_entries: self.by_owner.entry_count(),
+            nsec3_zone_entries: self.nsec3.zone_count(),
+            zone_entries: self.by_zone.entry_count(),
         }
     }
 

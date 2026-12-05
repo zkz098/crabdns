@@ -370,9 +370,11 @@ impl DnsPipeline {
                         error = %err,
                         "recursive resolution failed; falling back to configured upstream pool"
                     );
-                    return self
+                    let res = self
                         .exchange_and_validate(fallback_pool, fallback_query, domain, flags)
                         .await;
+                    recursor.record_relay_fallback(res.is_ok());
+                    return res;
                 }
                 let (ede_code, ede_text) = err.to_ede();
                 Err(ExchangeError::UpstreamFailedWithEde {

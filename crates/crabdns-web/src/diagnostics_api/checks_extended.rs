@@ -194,93 +194,6 @@ pub(crate) fn evaluate_tls_cert_file(cert_path: &Path, now: DateTime<Utc>) -> Di
     }
 }
 
-pub(crate) fn check_recursive_resolver(
-    state: &RouterState,
-    cfg: &crabdns_core::Config,
-) -> DiagnosticItem {
-    if !cfg.recursive.enabled {
-        return DiagnosticItem {
-            id: "recursive_resolver".to_string(),
-            category: DiagnosticCategory::Upstream,
-            status: DiagnosticStatus::Ok,
-            summary: "Built-in recursive resolver disabled (Relay mode)".to_string(),
-            detail: None,
-            hint: None,
-            action_tab: None,
-        };
-    }
-
-    let (rec_opt, root_opt, nsec) = state.app.pipeline.recursive_status();
-    let Some(rec) = rec_opt else {
-        return DiagnosticItem {
-            id: "recursive_resolver".to_string(),
-            category: DiagnosticCategory::Upstream,
-            status: DiagnosticStatus::Error,
-            summary: "Recursive mode enabled but recursor is not initialized".to_string(),
-            detail: None,
-            hint: Some("Save recursive settings or restart the service.".to_string()),
-            action_tab: Some("settings".to_string()),
-        };
-    };
-
-    let root_summary = root_opt.map_or_else(
-        || "RFC 8806 root: unloaded".to_string(),
-        |r| {
-            format!(
-                "RFC 8806 root: {} TLDs ({} hits)",
-                r.tld_count,
-                r.apex_hits + r.ds_hits + r.nsec_nxdomain_hits
-            )
-        },
-    );
-    let nsec_hits = nsec.nodata_hits + nsec.nxdomain_hits;
-    let detail = Some(format!(
-        "Queries: {} (ok {}, nx {}, nodata {}, bogus {}, timeout {}, fail {}); {}; RFC 8198 NSEC/3: {} cached ({} hits)",
-        rec.queries_total,
-        rec.queries_succeeded,
-        rec.queries_nxdomain,
-        rec.queries_nodata,
-        rec.queries_dnssec_bogus,
-        rec.queries_timeout,
-        rec.queries_failed,
-        root_summary,
-        nsec.ingested,
-        nsec_hits,
-    ));
-
-    let failed = rec.queries_timeout.saturating_add(rec.queries_failed);
-    if rec.queries_total >= 10 && failed.saturating_mul(100) / rec.queries_total >= 20 {
-        return DiagnosticItem {
-            id: "recursive_resolver".to_string(),
-            category: DiagnosticCategory::Upstream,
-            status: DiagnosticStatus::Warn,
-            summary: format!(
-                "High recursive failure/timeout rate ({failed}/{})",
-                rec.queries_total
-            ),
-            detail,
-            hint: Some(
-                "Check root server reachability and IPv4/IPv6 policy in Recursive settings."
-                    .to_string(),
-            ),
-            action_tab: Some("settings".to_string()),
-        };
-    }
-
-    DiagnosticItem {
-        id: "recursive_resolver".to_string(),
-        category: DiagnosticCategory::Upstream,
-        status: DiagnosticStatus::Ok,
-        summary: format!(
-            "Built-in recursor active (IPv6: {})",
-            if rec.ipv6_active { "on" } else { "off" }
-        ),
-        detail,
-        hint: None,
-        action_tab: None,
-    }
-}
-
 pub(crate) fn check_open_resolver_risk(cfg: &crabdns_core::Config) -> DiagnosticItem {
     let wildcard_bind = cfg.bootstrap.listen_dns.ip().is_unspecified();
     let no_acl = cfg.allow_cidrs.is_empty();
@@ -472,11 +385,14 @@ pub(crate) fn check_dnssec_and_clock(cfg: &crabdns_core::Config) -> DiagnosticIt
         .unwrap_or_default()
         .as_secs();
 
+    let effective_dnssec =
+        cfg.dnssec_enabled || (cfg.recursive.enabled && cfg.recursive.dnssec_validate);
+
     if now_secs < MIN_SANE_UNIX_SECS {
         return DiagnosticItem {
             id: "dnssec_clock".to_string(),
             category: DiagnosticCategory::Security,
-            status: if cfg.dnssec_enabled {
+            status: if effective_dnssec {
                 DiagnosticStatus::Error
             } else {
                 DiagnosticStatus::Warn
@@ -493,7 +409,7 @@ pub(crate) fn check_dnssec_and_clock(cfg: &crabdns_core::Config) -> DiagnosticIt
         };
     }
 
-    if cfg.dnssec_enabled {
+    if effective_dnssec {
         let invalid_anchors = cfg
             .dnssec_trust_anchors
             .iter()
@@ -508,6 +424,29 @@ pub(crate) fn check_dnssec_and_clock(cfg: &crabdns_core::Config) -> DiagnosticIt
                 detail: Some(format!("{invalid_anchors} empty trust anchor entry found.")),
                 hint: Some(
                     "Remove empty entries from dnssec_trust_anchors in Settings.".to_string(),
+                ),
+                action_tab: Some("settings".to_string()),
+            };
+        }
+        let broad_ntas: Vec<&str> = cfg
+            .dnssec_ntas
+            .iter()
+            .map(|n| n.domain.trim().trim_end_matches('.'))
+            .filter(|d| !d.is_empty() && !d.contains('.'))
+            .collect();
+        if !broad_ntas.is_empty() {
+            return DiagnosticItem {
+                id: "dnssec_clock".to_string(),
+                category: DiagnosticCategory::Security,
+                status: DiagnosticStatus::Warn,
+                summary: "Overly broad DNSSEC Negative Trust Anchor (NTA) configured".to_string(),
+                detail: Some(format!(
+                    "Top-level or root NTA(s) disable DNSSEC validation for entire zones: {}",
+                    broad_ntas.join(", ")
+                )),
+                hint: Some(
+                    "Restrict dnssec_ntas to specific domains rather than root or TLDs."
+                        .to_string(),
                 ),
                 action_tab: Some("settings".to_string()),
             };

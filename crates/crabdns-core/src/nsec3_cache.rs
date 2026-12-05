@@ -51,6 +51,10 @@ impl Nsec3Store {
         self.by_zone.invalidate_all();
     }
 
+    pub fn zone_count(&self) -> u64 {
+        self.by_zone.entry_count()
+    }
+
     /// Ingests validated `NSEC3` records from an `AD=1` response; returns count ingested.
     pub fn ingest(&self, msg: &Message, now: Instant) -> u64 {
         let mut count = 0_u64;

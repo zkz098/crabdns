@@ -51,6 +51,37 @@ fn outcome_label(outcome: &QueryOutcome) -> &'static str {
     }
 }
 
+fn build_routing_detail(
+    split_dns_rule: Option<&str>,
+    outcome: &str,
+    upstream: Option<&str>,
+    recursive_enabled: bool,
+) -> String {
+    if let Some(split) = split_dns_rule {
+        return format!("Matched Split DNS: {split}");
+    }
+    if outcome == "Cached" {
+        return "Served from local DNS cache".to_string();
+    }
+    if let Some(up) = upstream {
+        if up == crabdns_core::LOCAL_ROOT_UPSTREAM_LABEL {
+            return "Answered locally via RFC 8806 root zone".to_string();
+        }
+        if up == crabdns_core::NSEC_CACHE_UPSTREAM_LABEL {
+            return "Synthesized locally via RFC 8198 aggressive NSEC cache".to_string();
+        }
+        if up == crabdns_core::RECURSIVE_UPSTREAM_LABEL {
+            return "Resolved iteratively via built-in recursive resolver".to_string();
+        }
+        if recursive_enabled {
+            return format!("Recursive relay fallback via {up}");
+        }
+    } else if recursive_enabled {
+        return "Built-in recursive resolver".to_string();
+    }
+    "Default upstream pool".to_string()
+}
+
 fn match_split_dns_rule_summary(
     domain: &str,
     rules: &[crabdns_core::SplitDnsRule],
@@ -181,6 +212,8 @@ pub async fn trace_domain_resolution(
             )
         };
 
+    let ad_bit = matches!(&packet_res, Ok(resp) if resp.len() >= 4 && (resp[3] & 0x20) != 0);
+
     let mut steps = Vec::new();
     steps.push(DomainTraceStep {
         stage: "filter".to_string(),
@@ -196,18 +229,20 @@ pub async fn trace_domain_resolution(
         },
     });
 
+    let routing_detail = build_routing_detail(
+        split_dns_rule.as_deref(),
+        &outcome,
+        upstream.as_deref(),
+        cfg.recursive.enabled,
+    );
+
     steps.push(DomainTraceStep {
         stage: "routing".to_string(),
         status: DiagnosticStatus::Ok,
-        detail: if let Some(ref split) = split_dns_rule {
-            format!("Matched Split DNS: {split}")
-        } else if outcome == "Cached" {
-            "Served from local DNS cache".to_string()
-        } else {
-            "Default upstream pool".to_string()
-        },
+        detail: routing_detail,
     });
 
+    let dnssec_suffix = if ad_bit { " · DNSSEC AD=1" } else { "" };
     steps.push(DomainTraceStep {
         stage: "result".to_string(),
         status: if outcome == "Error" || rcode == "SERVFAIL" {
@@ -216,7 +251,7 @@ pub async fn trace_domain_resolution(
             DiagnosticStatus::Ok
         },
         detail: format!(
-            "{outcome} ({rcode}) in {elapsed_ms:.1} ms{}",
+            "{outcome} ({rcode}) in {elapsed_ms:.1} ms{}{dnssec_suffix}",
             upstream.as_ref().map_or_default(|u| format!(" via {u}"))
         ),
     });

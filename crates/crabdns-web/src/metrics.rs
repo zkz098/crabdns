@@ -4,7 +4,8 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use crabdns_core::{
-    CacheStats, FilterStats, LatencyHistogramSnapshot, PipelineRuntimeMetrics, UpstreamStatus,
+    CacheStats, FilterStats, LatencyHistogramSnapshot, LocalRootStats, NsecCacheStats,
+    PipelineRuntimeMetrics, RecursorStats, UpstreamStatus,
 };
 use crabdns_storage::{StatsSnapshot, StorageRuntimeMetrics};
 
@@ -38,6 +39,9 @@ pub async fn prometheus_metrics(State(state): State<RouterState>) -> Response {
     let (paused, _) = state.app.pipeline.blocking_status();
     let runtime = state.app.pipeline.runtime_metrics();
     let latency = state.app.pipeline.latency_snapshot();
+    let recursive_enabled = state.app.config.load().recursive.enabled;
+    let (recursor_stats, local_root_stats, nsec_stats) = state.app.pipeline.recursive_status();
+    let recursor_latency = state.app.pipeline.recursor_latency_snapshot();
     let auth_sessions = state.sessions.active_sessions();
     let auth_attempts = state.login_limiter.tracked_entries();
     let proc_metrics = tokio::task::spawn_blocking(read_process_metrics)
@@ -61,6 +65,14 @@ pub async fn prometheus_metrics(State(state): State<RouterState>) -> Response {
         auth_sessions,
         auth_attempts,
         storage_entries,
+    );
+    write_recursive_metrics(
+        &mut out,
+        recursive_enabled,
+        recursor_stats.as_ref(),
+        recursor_latency.as_ref(),
+        local_root_stats.as_ref(),
+        &nsec_stats,
     );
 
     (
@@ -235,6 +247,157 @@ fn write_query_latency_histogram(out: &mut String, latency: &LatencyHistogramSna
          crabdns_query_duration_seconds_sum {:.6}\n\
          crabdns_query_duration_seconds_count {}",
         latency.inf_count, latency.sum_secs, latency.count
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_recursive_metrics(
+    out: &mut String,
+    recursive_enabled: bool,
+    recursor: Option<&RecursorStats>,
+    recursor_latency: Option<&LatencyHistogramSnapshot>,
+    local_root: Option<&LocalRootStats>,
+    nsec_cache: &NsecCacheStats,
+) {
+    let _ = writeln!(
+        out,
+        "# HELP crabdns_recursive_enabled Whether built-in recursive resolution is enabled (1=enabled, 0=disabled).\n\
+         # TYPE crabdns_recursive_enabled gauge\n\
+         crabdns_recursive_enabled {}",
+        u8::from(recursive_enabled)
+    );
+
+    if let Some(rec) = recursor {
+        let _ = writeln!(
+            out,
+            "# HELP crabdns_recursor_queries_total Built-in recursor queries by outcome.\n\
+             # TYPE crabdns_recursor_queries_total counter\n\
+             crabdns_recursor_queries_total{{outcome=\"succeeded\"}} {}\n\
+             crabdns_recursor_queries_total{{outcome=\"nxdomain\"}} {}\n\
+             crabdns_recursor_queries_total{{outcome=\"nodata\"}} {}\n\
+             crabdns_recursor_queries_total{{outcome=\"dnssec_bogus\"}} {}\n\
+             crabdns_recursor_queries_total{{outcome=\"timeout\"}} {}\n\
+             crabdns_recursor_queries_total{{outcome=\"failed\"}} {}\n\
+             # HELP crabdns_recursor_ipv6_active Whether recursive IPv6 queries are currently active.\n\
+             # TYPE crabdns_recursor_ipv6_active gauge\n\
+             crabdns_recursor_ipv6_active {}\n\
+             # HELP crabdns_recursor_v6_suppressed Whether recursive IPv6 is temporarily suppressed in Auto mode.\n\
+             # TYPE crabdns_recursor_v6_suppressed gauge\n\
+             crabdns_recursor_v6_suppressed {}\n\
+             # HELP crabdns_recursor_v4_fallback_queries_total Recursive queries routed to IPv4 fallback during IPv6 suppression.\n\
+             # TYPE crabdns_recursor_v4_fallback_queries_total counter\n\
+             crabdns_recursor_v4_fallback_queries_total {}\n\
+             # HELP crabdns_recursor_nta_bypass_total Recursive queries skipping DNSSEC validation due to NTA match.\n\
+             # TYPE crabdns_recursor_nta_bypass_total counter\n\
+             crabdns_recursor_nta_bypass_total {}\n\
+             # HELP crabdns_recursor_relay_fallback_triggered_total Times recursive failure triggered relay upstream fallback.\n\
+             # TYPE crabdns_recursor_relay_fallback_triggered_total counter\n\
+             crabdns_recursor_relay_fallback_triggered_total {}\n\
+             # HELP crabdns_recursor_relay_fallback_succeeded_total Times recursive relay fallback succeeded.\n\
+             # TYPE crabdns_recursor_relay_fallback_succeeded_total counter\n\
+             crabdns_recursor_relay_fallback_succeeded_total {}\n\
+             # HELP crabdns_recursor_active_inflight Current in-flight recursive queries.\n\
+             # TYPE crabdns_recursor_active_inflight gauge\n\
+             crabdns_recursor_active_inflight {}\n\
+             # HELP crabdns_recursor_open_zones Current zones with an open or half-open recursive circuit breaker.\n\
+             # TYPE crabdns_recursor_open_zones gauge\n\
+             crabdns_recursor_open_zones {}\n\
+             # HELP crabdns_recursor_circuit_breaker_rejects_total Recursive queries rejected by zone circuit breakers.\n\
+             # TYPE crabdns_recursor_circuit_breaker_rejects_total counter\n\
+             crabdns_recursor_circuit_breaker_rejects_total {}\n\
+             # HELP crabdns_recursor_concurrency_rejects_total Recursive queries rejected by concurrency limit.\n\
+             # TYPE crabdns_recursor_concurrency_rejects_total counter\n\
+             crabdns_recursor_concurrency_rejects_total {}",
+            rec.queries_succeeded,
+            rec.queries_nxdomain,
+            rec.queries_nodata,
+            rec.queries_dnssec_bogus,
+            rec.queries_timeout,
+            rec.queries_failed,
+            u8::from(rec.ipv6_active),
+            u8::from(rec.v6_suppressed),
+            rec.v4_fallback_queries,
+            rec.nta_bypass_count,
+            rec.relay_fallback_triggered,
+            rec.relay_fallback_succeeded,
+            rec.active_inflight,
+            rec.open_zones_count,
+            rec.circuit_breaker_rejects,
+            rec.concurrency_rejects,
+        );
+    }
+
+    if let Some(lat) = recursor_latency {
+        let _ = writeln!(
+            out,
+            "# HELP crabdns_recursor_query_duration_seconds Built-in recursor iterative resolution latency in seconds.\n\
+             # TYPE crabdns_recursor_query_duration_seconds histogram"
+        );
+        for (bound_secs, count) in &lat.buckets {
+            let _ = writeln!(
+                out,
+                "crabdns_recursor_query_duration_seconds_bucket{{le=\"{bound_secs}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "crabdns_recursor_query_duration_seconds_bucket{{le=\"+Inf\"}} {}\n\
+             crabdns_recursor_query_duration_seconds_sum {:.6}\n\
+             crabdns_recursor_query_duration_seconds_count {}",
+            lat.inf_count, lat.sum_secs, lat.count
+        );
+    }
+
+    if let Some(root) = local_root {
+        let _ = writeln!(
+            out,
+            "# HELP crabdns_local_root_hits_total RFC 8806 local root zone local hits by kind.\n\
+             # TYPE crabdns_local_root_hits_total counter\n\
+             crabdns_local_root_hits_total{{kind=\"apex\"}} {}\n\
+             crabdns_local_root_hits_total{{kind=\"ds\"}} {}\n\
+             crabdns_local_root_hits_total{{kind=\"nsec_nxdomain\"}} {}\n\
+             # HELP crabdns_local_root_tlds Number of TLDs in the loaded RFC 8806 local root zone.\n\
+             # TYPE crabdns_local_root_tlds gauge\n\
+             crabdns_local_root_tlds {}\n\
+             # HELP crabdns_local_root_nsecs Number of NSEC records in the loaded RFC 8806 local root zone.\n\
+             # TYPE crabdns_local_root_nsecs gauge\n\
+             crabdns_local_root_nsecs {}\n\
+             # HELP crabdns_local_root_age_seconds Seconds since the current RFC 8806 local root zone was loaded.\n\
+             # TYPE crabdns_local_root_age_seconds gauge\n\
+             crabdns_local_root_age_seconds {}\n\
+             # HELP crabdns_local_root_expired Whether the loaded RFC 8806 local root zone has expired.\n\
+             # TYPE crabdns_local_root_expired gauge\n\
+             crabdns_local_root_expired {}",
+            root.apex_hits,
+            root.ds_hits,
+            root.nsec_nxdomain_hits,
+            root.tld_count,
+            root.nsec_count,
+            root.age_secs,
+            u8::from(root.is_expired),
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP crabdns_nsec_cache_ingested_total Validated NSEC/NSEC3 records ingested into aggressive negative cache.\n\
+         # TYPE crabdns_nsec_cache_ingested_total counter\n\
+         crabdns_nsec_cache_ingested_total {}\n\
+         # HELP crabdns_nsec_cache_hits_total RFC 8198 aggressive NSEC/NSEC3 cache synthesis hits.\n\
+         # TYPE crabdns_nsec_cache_hits_total counter\n\
+         crabdns_nsec_cache_hits_total{{kind=\"nodata\"}} {}\n\
+         crabdns_nsec_cache_hits_total{{kind=\"nxdomain\"}} {}\n\
+         # HELP crabdns_nsec_cache_entries Current entries in RFC 8198 aggressive NSEC/NSEC3 cache.\n\
+         # TYPE crabdns_nsec_cache_entries gauge\n\
+         crabdns_nsec_cache_entries{{kind=\"nsec\"}} {}\n\
+         crabdns_nsec_cache_entries{{kind=\"nsec3_zones\"}} {}\n\
+         crabdns_nsec_cache_entries{{kind=\"zones\"}} {}",
+        nsec_cache.ingested,
+        nsec_cache.nodata_hits,
+        nsec_cache.nxdomain_hits,
+        nsec_cache.nsec_entries,
+        nsec_cache.nsec3_zone_entries,
+        nsec_cache.zone_entries,
     );
 }
 

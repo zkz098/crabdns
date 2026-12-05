@@ -241,11 +241,15 @@ impl RecursorReliabilityGuard {
     }
 
     pub(crate) fn is_v6_suppressed(&self) -> bool {
+        self.v6_suppress_remaining_secs() > 0
+    }
+
+    pub(crate) fn v6_suppress_remaining_secs(&self) -> u64 {
         if !self.auto_v6_fallback {
-            return false;
+            return 0;
         }
         let until = self.v6_suppressed_until_secs.load(Ordering::Relaxed);
-        until > now_unix_secs()
+        until.saturating_sub(now_unix_secs())
     }
 
     /// Checks whether `fqdn`'s zone circuit breaker allows a request to proceed.
@@ -360,6 +364,21 @@ impl RecursorReliabilityGuard {
                 ZoneBreakerState::Closed { .. } => false,
             })
             .count()
+    }
+
+    pub(crate) fn open_zone_names(&self) -> Vec<String> {
+        let now = Instant::now();
+        let mut zones: Vec<String> = self
+            .zone_breakers
+            .iter()
+            .filter_map(|(zone, state)| match state {
+                ZoneBreakerState::Open { open_until } if now < open_until => Some((*zone).clone()),
+                ZoneBreakerState::HalfOpen { .. } => Some((*zone).clone()),
+                _ => None,
+            })
+            .collect();
+        zones.sort();
+        zones
     }
 
     pub(crate) fn circuit_breaker_rejects(&self) -> u64 {

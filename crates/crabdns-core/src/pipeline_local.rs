@@ -270,6 +270,22 @@ impl DnsPipeline {
         (rec, root, nsec)
     }
 
+    pub fn recursor_latency_snapshot(&self) -> Option<LatencyHistogramSnapshot> {
+        self.recursor.load_full().map(|r| {
+            let (buckets, inf_count, sum_secs, count) = r.latency_raw();
+            LatencyHistogramSnapshot {
+                buckets,
+                inf_count,
+                sum_secs,
+                count,
+            }
+        })
+    }
+
+    pub fn recursor_open_zones(&self) -> Vec<String> {
+        self.recursor.load_full().map_or_default(|r| r.open_zones())
+    }
+
     pub fn set_llmnr_enabled(&self, enabled: bool) {
         self.llmnr_enabled.store(enabled, Ordering::Relaxed);
         self.llmnr_notify.notify_waiters();

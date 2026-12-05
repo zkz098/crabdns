@@ -15,6 +15,7 @@ const ITEM_TITLE_KEYS: Record<string, TranslationKey> = {
   upstream_health: "diagItemUpstreamHealth",
   bootstrap_dns: "diagItemBootstrapDns",
   recursive_resolver: "diagItemRecursiveResolver",
+  recursive_root_reachability: "diagItemRootReachability",
   forwarding_loop: "diagItemForwardingLoop",
   webui_auth: "diagItemWebuiAuth",
   tls_cert_health: "diagItemTlsCert",
@@ -327,12 +328,14 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                     label={t("diagMetricRecursorQueries")}
                     value={
                       r().metrics.recursor
-                        ? r().metrics.recursor!.queries_total.toLocaleString()
+                        ? r().metrics.recursor!.avg_latency_ms !== null
+                          ? `${r().metrics.recursor!.queries_total.toLocaleString()} (${r().metrics.recursor!.avg_latency_ms!.toFixed(1)} ms)`
+                          : r().metrics.recursor!.queries_total.toLocaleString()
                         : "-"
                     }
                     subLabel={
                       r().metrics.recursor
-                        ? `IPv6: ${r().metrics.recursor!.ipv6_active ? "on" : "off"} · Timeout: ${r().metrics.recursor!.queries_timeout}`
+                        ? `IPv6: ${r().metrics.recursor!.v6_suppressed ? `suppressed (${r().metrics.recursor!.v6_suppress_remaining_secs}s)` : r().metrics.recursor!.ipv6_active ? "on" : "off"} · Timeout: ${r().metrics.recursor!.queries_timeout} · Open: ${r().metrics.recursor!.open_zones_count}${r().metrics.recursor!.relay_fallback_triggered > 0 ? ` · Fallback: ${r().metrics.recursor!.relay_fallback_succeeded}/${r().metrics.recursor!.relay_fallback_triggered}` : ""}`
                         : t("diagMetricNoData")
                     }
                     icon="i-ri-git-branch-line"
@@ -340,7 +343,9 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                       !r().metrics.recursor
                         ? "error"
                         : r().metrics.recursor!.queries_dnssec_bogus > 0 ||
-                            r().metrics.recursor!.queries_timeout > 0
+                            r().metrics.recursor!.queries_timeout > 0 ||
+                            r().metrics.recursor!.open_zones_count > 0 ||
+                            r().metrics.recursor!.v6_suppressed
                           ? "warn"
                           : "ok"
                     }
@@ -354,18 +359,24 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
                     }
                     subLabel={
                       r().metrics.local_root
-                        ? `${(r().metrics.local_root!.apex_hits + r().metrics.local_root!.ds_hits + r().metrics.local_root!.nsec_nxdomain_hits).toLocaleString()} hits · ${r().metrics.local_root!.nsec_count.toLocaleString()} NSEC`
+                        ? `${(r().metrics.local_root!.apex_hits + r().metrics.local_root!.ds_hits + r().metrics.local_root!.nsec_nxdomain_hits).toLocaleString()} hits · ${r().metrics.local_root!.nsec_count.toLocaleString()} NSEC${r().metrics.local_root!.soa_serial !== null ? ` · #${r().metrics.local_root!.soa_serial}` : ""}${r().metrics.local_root!.is_expired ? " (EXPIRED)" : ""}`
                         : t("diagMetricNoData")
                     }
                     icon="i-ri-global-line"
-                    tone={r().metrics.local_root ? "ok" : "neutral"}
+                    tone={
+                      !r().metrics.local_root
+                        ? "neutral"
+                        : r().metrics.local_root!.is_expired
+                          ? "warn"
+                          : "ok"
+                    }
                   />
                   <HealthMetricCard
                     label={t("diagMetricAggressiveNsec")}
                     value={(
                       r().metrics.nsec_cache.nodata_hits + r().metrics.nsec_cache.nxdomain_hits
                     ).toLocaleString()}
-                    subLabel={`${r().metrics.nsec_cache.ingested.toLocaleString()} cached (NODATA ${r().metrics.nsec_cache.nodata_hits} · NX ${r().metrics.nsec_cache.nxdomain_hits})`}
+                    subLabel={`${r().metrics.nsec_cache.nsec_entries.toLocaleString()} NSEC / ${r().metrics.nsec_cache.nsec3_zone_entries.toLocaleString()} NSEC3z (${r().metrics.nsec_cache.ingested.toLocaleString()} in · NODATA ${r().metrics.nsec_cache.nodata_hits} · NX ${r().metrics.nsec_cache.nxdomain_hits})`}
                     icon="i-ri-flashlight-line"
                     tone={
                       r().metrics.nsec_cache.nodata_hits + r().metrics.nsec_cache.nxdomain_hits > 0

@@ -22,6 +22,51 @@ use config::resolve_ip_family_flags;
 pub(crate) use config::{ROOT_SERVERS, build_recursor_options, build_root_hints};
 pub use config::{RecursiveConfig, RecursiveIpMode, RecursiveQnameMinimization, RecursorStats};
 
+const RECURSOR_LATENCY_BOUNDS_US: [u64; 14] = [
+    100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
+    1_000_000, 5_000_000,
+];
+
+#[derive(Debug, Default)]
+struct RecursorLatencyHistogram {
+    buckets: [AtomicU64; 14],
+    inf_bucket: AtomicU64,
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
+
+impl RecursorLatencyHistogram {
+    fn record(&self, elapsed_us: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(elapsed_us, Ordering::Relaxed);
+        if let Some(idx) = RECURSOR_LATENCY_BOUNDS_US
+            .iter()
+            .position(|&bound| elapsed_us <= bound)
+        {
+            self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.inf_bucket.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot_raw(&self) -> (Vec<(f64, u64)>, u64, f64, u64) {
+        let mut cumulative = 0_u64;
+        let mut buckets = Vec::with_capacity(RECURSOR_LATENCY_BOUNDS_US.len());
+        for (idx, bound_us) in RECURSOR_LATENCY_BOUNDS_US.iter().enumerate() {
+            cumulative = cumulative.saturating_add(self.buckets[idx].load(Ordering::Relaxed));
+            #[allow(clippy::cast_precision_loss)]
+            let bound_secs = *bound_us as f64 / 1_000_000.0;
+            buckets.push((bound_secs, cumulative));
+        }
+        let inf = cumulative.saturating_add(self.inf_bucket.load(Ordering::Relaxed));
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let count = self.count.load(Ordering::Relaxed);
+        #[allow(clippy::cast_precision_loss)]
+        let sum_secs = sum_us as f64 / 1_000_000.0;
+        (buckets, inf, sum_secs, count)
+    }
+}
+
 #[derive(Debug, Default)]
 #[allow(clippy::struct_field_names)]
 struct RecursorCounters {
@@ -32,6 +77,10 @@ struct RecursorCounters {
     queries_dnssec_bogus: AtomicU64,
     queries_timeout: AtomicU64,
     queries_failed: AtomicU64,
+    v4_fallback_queries: AtomicU64,
+    nta_bypass_count: AtomicU64,
+    relay_fallback_triggered: AtomicU64,
+    relay_fallback_succeeded: AtomicU64,
 }
 
 /// Structured error returned by [`BuiltinRecursor::query_message`].
@@ -150,6 +199,7 @@ pub struct BuiltinRecursor<P: RuntimeProvider = TokioRuntimeProvider> {
     warmup_domains: Vec<String>,
     ntas: Arc<NtaList>,
     stats: RecursorCounters,
+    latency: RecursorLatencyHistogram,
     guard: RecursorReliabilityGuard,
 }
 
@@ -271,6 +321,7 @@ impl<P: RuntimeProvider> BuiltinRecursor<P> {
             warmup_domains,
             ntas,
             stats: RecursorCounters::default(),
+            latency: RecursorLatencyHistogram::default(),
             guard: RecursorReliabilityGuard::with_config(has_v4_fallback, guard_cfg),
         })
     }
@@ -292,6 +343,14 @@ impl<P: RuntimeProvider> BuiltinRecursor<P> {
 
     /// Returns a snapshot of runtime query counters for this recursor.
     pub fn stats(&self) -> RecursorStats {
+        let (_, _, sum_secs, count) = self.latency.snapshot_raw();
+        #[allow(clippy::cast_precision_loss)]
+        let avg_latency_ms = if count > 0 {
+            Some((sum_secs / count as f64) * 1000.0)
+        } else {
+            None
+        };
+        let v6_suppress_remaining_secs = self.guard.v6_suppress_remaining_secs();
         RecursorStats {
             queries_total: self.stats.queries_total.load(Ordering::Relaxed),
             queries_succeeded: self.stats.queries_succeeded.load(Ordering::Relaxed),
@@ -301,10 +360,39 @@ impl<P: RuntimeProvider> BuiltinRecursor<P> {
             queries_timeout: self.stats.queries_timeout.load(Ordering::Relaxed),
             queries_failed: self.stats.queries_failed.load(Ordering::Relaxed),
             ipv6_active: self.is_ipv6_active(),
+            v6_suppressed: v6_suppress_remaining_secs > 0,
+            v6_suppress_remaining_secs,
+            v4_fallback_queries: self.stats.v4_fallback_queries.load(Ordering::Relaxed),
+            nta_bypass_count: self.stats.nta_bypass_count.load(Ordering::Relaxed),
+            relay_fallback_triggered: self.stats.relay_fallback_triggered.load(Ordering::Relaxed),
+            relay_fallback_succeeded: self.stats.relay_fallback_succeeded.load(Ordering::Relaxed),
+            avg_latency_ms,
             active_inflight: self.guard.active_inflight(),
             open_zones_count: self.guard.open_zones_count(),
             circuit_breaker_rejects: self.guard.circuit_breaker_rejects(),
             concurrency_rejects: self.guard.concurrency_rejects(),
+        }
+    }
+
+    /// Returns raw histogram snapshot `(buckets, inf_count, sum_secs, count)` of pure recursive latency.
+    pub fn latency_raw(&self) -> (Vec<(f64, u64)>, u64, f64, u64) {
+        self.latency.snapshot_raw()
+    }
+
+    /// Returns sorted list of zone names whose circuit breaker is currently open or half-open.
+    pub fn open_zones(&self) -> Vec<String> {
+        self.guard.open_zone_names()
+    }
+
+    /// Records a relay fallback attempt and whether it succeeded.
+    pub(crate) fn record_relay_fallback(&self, succeeded: bool) {
+        self.stats
+            .relay_fallback_triggered
+            .fetch_add(1, Ordering::Relaxed);
+        if succeeded {
+            self.stats
+                .relay_fallback_succeeded
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -351,22 +439,30 @@ impl<P: RuntimeProvider> BuiltinRecursor<P> {
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        let skip_validation = request.checking_disabled
-            || (self.dnssec_validate && self.ntas.is_covered(&fqdn_str, now_unix));
+        let nta_hit = self.dnssec_validate && self.ntas.is_covered(&fqdn_str, now_unix);
+        if nta_hit && !request.checking_disabled {
+            self.stats.nta_bypass_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let skip_validation = request.checking_disabled || nta_hit;
 
         let pair = if self.guard.is_v6_suppressed() {
+            if self.v4_fallback.is_some() {
+                self.stats
+                    .v4_fallback_queries
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             self.v4_fallback.as_ref().unwrap_or(&self.primary)
         } else {
             &self.primary
         };
         let resolver = pair.select(skip_validation);
 
-        let Ok(res) = tokio::time::timeout(
-            self.timeout,
-            resolver.resolve(query, Instant::now(), want_do),
-        )
-        .await
-        else {
+        let started_at = Instant::now();
+        let resolve_res =
+            tokio::time::timeout(self.timeout, resolver.resolve(query, started_at, want_do)).await;
+        let elapsed_us = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.latency.record(elapsed_us);
+        let Ok(res) = resolve_res else {
             self.guard.record_failure(&fqdn_str, true);
             self.stats.queries_timeout.fetch_add(1, Ordering::Relaxed);
             return Err(RecursorQueryError::Timeout);

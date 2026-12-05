@@ -3,4 +3,4 @@
 /**
  * Snapshot of runtime counters for [`super::BuiltinRecursor`].
  */
-export type RecursorStats = { queries_total: number, queries_succeeded: number, queries_nxdomain: number, queries_nodata: number, queries_dnssec_bogus: number, queries_timeout: number, queries_failed: number, ipv6_active: boolean, active_inflight: number, open_zones_count: number, circuit_breaker_rejects: number, concurrency_rejects: number, };
+export type RecursorStats = { queries_total: number, queries_succeeded: number, queries_nxdomain: number, queries_nodata: number, queries_dnssec_bogus: number, queries_timeout: number, queries_failed: number, ipv6_active: boolean, v6_suppressed: boolean, v6_suppress_remaining_secs: number, v4_fallback_queries: number, nta_bypass_count: number, relay_fallback_triggered: number, relay_fallback_succeeded: number, avg_latency_ms: number | null, active_inflight: number, open_zones_count: number, circuit_breaker_rejects: number, concurrency_rejects: number, };

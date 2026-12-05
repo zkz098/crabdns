@@ -1,5 +1,6 @@
 mod checks_core;
 mod checks_extended;
+mod checks_recursive;
 mod trace;
 mod types;
 
@@ -68,7 +69,8 @@ pub async fn run_system_diagnostics(
         &cfg.split_dns,
     );
     let auth_item = checks_core::check_webui_auth(cfg.web_auth_enabled, &cfg.web_password_hash);
-    let recursive_item = checks_extended::check_recursive_resolver(&state, &cfg);
+    let recursive_item = checks_recursive::check_recursive_resolver(&state, &cfg);
+    let root_reach_item = checks_recursive::check_recursive_root_reachability(&cfg).await;
     let open_resolver_item = checks_extended::check_open_resolver_risk(&cfg);
     let dnssec_clock_item = checks_extended::check_dnssec_and_clock(&cfg);
     let cache_item = checks_extended::check_cache_config(&cfg, &state);
@@ -81,6 +83,7 @@ pub async fn run_system_diagnostics(
         upstream_item,
         bootstrap_item,
         recursive_item,
+        root_reach_item,
         loop_item,
         auth_item,
         tls_item,
