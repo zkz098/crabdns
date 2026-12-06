@@ -102,10 +102,12 @@ impl DnsPipeline {
         resp.metadata.response_code = ResponseCode::NoError;
         resp.add_query(question.clone());
         for val in values.iter() {
+            let txt_rdata = TXT::try_new(std::iter::once(val.as_bytes()))
+                .map_err(|e| crate::error::CoreError::Protocol(e.to_string()))?;
             resp.add_answer(Record::from_rdata(
                 question.name().clone(),
                 60,
-                RData::TXT(TXT::new(vec![val.clone()])),
+                RData::TXT(txt_rdata),
             ));
         }
         let wire = resp

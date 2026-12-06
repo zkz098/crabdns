@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onSettled } from "solid-js";
 import { t } from "../../i18n";
 import type { BlockMode } from "../../types/BlockMode";
 import type { LocalRootStats } from "../../types/LocalRootStats";
@@ -98,7 +98,7 @@ export function BasicSettingsSection(props: SettingsViewProps) {
     }
   }
 
-  onMount(() => {
+  onSettled(() => {
     void fetchRecursiveStats();
   });
 

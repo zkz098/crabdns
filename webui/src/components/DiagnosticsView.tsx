@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { locale, t, type TranslationKey } from "../i18n";
 import { translateDiagnosticText, translateTraceOutcome } from "../utils/diagnosticsI18n";
 import type { DiagnosticCategory } from "../types/DiagnosticCategory";
@@ -157,7 +157,7 @@ export function DiagnosticsView(props: { onNavigateTab?: (tab: string) => void }
     }
   }
 
-  onMount(() => {
+  onSettled(() => {
     void runDiagnostics();
   });
 

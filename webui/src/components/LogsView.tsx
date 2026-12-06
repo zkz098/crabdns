@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, onSettled, Show } from "solid-js";
 import { t } from "../i18n";
 import type { QueryEvent } from "../types/QueryEvent";
 import { OutcomeBadge } from "./OutcomeBadge";
@@ -75,13 +75,13 @@ export function LogsView(props: LogsViewProps) {
     typeof window !== "undefined" ? window.matchMedia("(min-width: 768px)").matches : true,
   );
 
-  onMount(() => {
+  onSettled(() => {
     if (typeof window === "undefined") return;
     const mq = window.matchMedia("(min-width: 768px)");
     setIsDesktop(mq.matches);
     const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
     mq.addEventListener("change", onChange);
-    onCleanup(() => mq.removeEventListener("change", onChange));
+    return () => mq.removeEventListener("change", onChange);
   });
 
   async function handleRefresh() {

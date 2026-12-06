@@ -516,14 +516,15 @@ mod tests {
         for i in 0..ring.len() {
             let next_idx = (i + 1) % ring.len();
             let owner = Name::from_ascii(format!("{}.example.org.", ring[i].0)).unwrap();
-            let nsec3 = NSEC3::new(
+            let nsec3 = NSEC3::try_new(
                 alg,
                 false, // opt_out = false
                 iter,
                 salt.clone(),
                 ring[next_idx].1.clone(),
                 ring[i].2.clone(),
-            );
+            )
+            .unwrap();
             msg.add_authority(Record::from_rdata(
                 owner.clone(),
                 300,
@@ -586,14 +587,15 @@ mod tests {
         let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
         msg.metadata.authentic_data = true;
         // Opt-Out NSEC3 covering the entire zone
-        let nsec3_optout = NSEC3::new(
+        let nsec3_optout = NSEC3::try_new(
             alg,
             true,
             1,
             vec![],
             h_zone.as_ref().to_vec(),
             [RecordType::SOA, RecordType::NS],
-        );
+        )
+        .unwrap();
         msg.add_authority(Record::from_rdata(
             owner.clone(),
             300,
@@ -621,14 +623,15 @@ mod tests {
         // High-iteration (>100) NSEC3 must be ignored
         let high_iter_owner =
             Name::from_ascii("00000000000000000000000000000000.optout.org.").unwrap();
-        let high_iter_nsec3 = NSEC3::new(
+        let high_iter_nsec3 = NSEC3::try_new(
             alg,
             false,
             150,
             vec![],
             h_zone.as_ref().to_vec(),
             [RecordType::A],
-        );
+        )
+        .unwrap();
         msg.add_authority(Record::from_rdata(
             high_iter_owner,
             300,

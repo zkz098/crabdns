@@ -1,4 +1,4 @@
-import { createSignal, onMount, Show } from "solid-js";
+import { createSignal, onSettled, Show } from "solid-js";
 import { translations, type Locale } from "../i18n/translations";
 import { syncThemeFromDom, theme, toggleTheme } from "../stores/theme";
 
@@ -14,7 +14,7 @@ export function Navbar(props: NavbarProps) {
   const switchHref = () => props.switchToHref ?? (props.lang === "en" ? "/zh/" : "/");
   const switchLabel = () => (props.lang === "en" ? "中文" : "EN");
 
-  onMount(() => {
+  onSettled(() => {
     syncThemeFromDom();
   });
 

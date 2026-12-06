@@ -26,7 +26,7 @@ export function InfoTooltip(props: InfoTooltipProps) {
       <button
         type="button"
         aria-label={props.label ?? "More info"}
-        aria-expanded={open()}
+        aria-expanded={open() ? "true" : "false"}
         aria-describedby={open() ? tooltipId : undefined}
         onMouseEnter={() => setOpen(true)}
         onMouseLeave={() => setOpen(false)}

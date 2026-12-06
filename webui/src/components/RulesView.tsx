@@ -673,7 +673,7 @@ export function RulesView(props: RulesViewProps) {
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={sub.enabled}
+                        aria-checked={sub.enabled ? "true" : "false"}
                         onClick={() => props.onToggleSubscription(sub)}
                         class={`mt-0.5 relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
                           sub.enabled
@@ -773,7 +773,7 @@ export function RulesView(props: RulesViewProps) {
               <button
                 type="button"
                 role="switch"
-                aria-checked={props.rulesEnabled}
+                aria-checked={props.rulesEnabled ? "true" : "false"}
                 onClick={() => props.onRulesEnabledChange(!props.rulesEnabled)}
                 class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border border-[#eaeaea] dark:border-[#262626] bg-[#fafafa] dark:bg-[#111111] text-[#171717] dark:text-[#ededed] cursor-pointer"
               >

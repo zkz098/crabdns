@@ -319,14 +319,17 @@ fn test_nsec_and_nsec3_wire_roundtrip_golden_synthesis() {
     let nsec3_rec = Record::from_rdata(
         nsec3_owner.clone(),
         300,
-        RData::DNSSEC(DNSSECRData::NSEC3(NSEC3::new(
-            Nsec3HashAlgorithm::SHA1,
-            true,
-            0,
-            vec![],
-            vec![0xFF; 20],
-            [RecordType::A],
-        ))),
+        RData::DNSSEC(DNSSECRData::NSEC3(
+            NSEC3::try_new(
+                Nsec3HashAlgorithm::SHA1,
+                true,
+                0,
+                vec![],
+                vec![0xFF; 20],
+                [RecordType::A],
+            )
+            .unwrap(),
+        )),
     );
     let mut nsec3_msg = Message::new(2, MessageType::Response, OpCode::Query);
     nsec3_msg.metadata.authentic_data = true;

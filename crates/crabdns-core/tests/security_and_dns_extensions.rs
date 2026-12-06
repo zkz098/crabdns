@@ -77,7 +77,7 @@ async fn spawn_large_txt_udp() -> SocketAddr {
                         resp.add_answer(Record::from_rdata(
                             q.name().clone(),
                             60,
-                            RData::TXT(TXT::new(vec![s])),
+                            RData::TXT(TXT::try_new(std::iter::once(s.as_bytes())).unwrap()),
                         ));
                     }
                 }

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { t, toggleLocale } from "../i18n";
 import { theme, toggleTheme } from "../theme";
 import type { BlockingStatusResponse } from "../types/BlockingStatusResponse";
@@ -29,8 +29,8 @@ export function Header(props: HeaderProps) {
   const [pauseMenuOpen, setPauseMenuOpen] = createSignal(false);
   let pauseContainerRef: HTMLDivElement | undefined;
 
-  createEffect(() => {
-    if (!pauseMenuOpen()) return;
+  createEffect(pauseMenuOpen, (open) => {
+    if (!open) return;
 
     const handlePointerDown = (e: PointerEvent) => {
       if (pauseContainerRef && !pauseContainerRef.contains(e.target as Node)) {
@@ -46,10 +46,10 @@ export function Header(props: HeaderProps) {
 
     document.addEventListener("pointerdown", handlePointerDown, true);
     document.addEventListener("keydown", handleKeyDown);
-    onCleanup(() => {
+    return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true);
       document.removeEventListener("keydown", handleKeyDown);
-    });
+    };
   });
 
   const formatRemaining = (secs: number | null | undefined) => {
@@ -133,7 +133,7 @@ export function Header(props: HeaderProps) {
                   <button
                     type="button"
                     aria-haspopup="menu"
-                    aria-expanded={pauseMenuOpen()}
+                    aria-expanded={pauseMenuOpen() ? "true" : "false"}
                     title={t("blockingPauseBtn")}
                     onClick={() => setPauseMenuOpen((v) => !v)}
                     class="h-8 px-2.5 rounded-lg text-xs font-medium bg-white dark:bg-[#111111] hover:bg-[#f4f4f5] dark:hover:bg-[#1a1a1a] text-[#171717] dark:text-[#ededed] border border-[#eaeaea] dark:border-[#262626] flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-all duration-200 active:scale-[0.96]"

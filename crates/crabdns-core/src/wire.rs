@@ -116,11 +116,9 @@ pub(crate) fn build_rewrite_response(
                 }
             }
             (RecordType::TXT, RewriteAction::Txt(text)) => {
-                resp.add_answer(Record::from_rdata(
-                    name,
-                    60,
-                    RData::TXT(TXT::new(vec![text.clone()])),
-                ));
+                let txt_rdata = TXT::try_new(std::iter::once(text.as_bytes()))
+                    .map_err(|e| CoreError::Protocol(e.to_string()))?;
+                resp.add_answer(Record::from_rdata(name, 60, RData::TXT(txt_rdata)));
             }
             _ => {}
         }

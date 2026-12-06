@@ -1,5 +1,5 @@
 import { createEffect, createSignal, createUniqueId, For, onCleanup, Show } from "solid-js";
-import { Portal } from "solid-js/web";
+import { Portal } from "@solidjs/web";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -322,8 +322,8 @@ export function SelectMenu<T extends string = string>(props: SelectMenuProps<T>)
     }
   }
 
-  createEffect(() => {
-    if (!open()) return;
+  createEffect(open, (isOpen) => {
+    if (!isOpen) return;
 
     const handlePointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
@@ -350,11 +350,11 @@ export function SelectMenu<T extends string = string>(props: SelectMenuProps<T>)
     window.addEventListener("resize", handleResize);
     window.addEventListener("scroll", handleScroll, true);
 
-    onCleanup(() => {
+    return () => {
       document.removeEventListener("pointerdown", handlePointerDown, true);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("scroll", handleScroll, true);
-    });
+    };
   });
 
   onCleanup(() => {
@@ -371,7 +371,7 @@ export function SelectMenu<T extends string = string>(props: SelectMenuProps<T>)
         type="button"
         disabled={props.disabled}
         aria-haspopup="listbox"
-        aria-expanded={open()}
+        aria-expanded={open() ? "true" : "false"}
         aria-controls={open() ? listboxId : undefined}
         aria-activedescendant={open() && activeIndex() >= 0 ? optionId(activeIndex()) : undefined}
         aria-label={props.ariaLabel}
@@ -451,8 +451,8 @@ export function SelectMenu<T extends string = string>(props: SelectMenuProps<T>)
                     id={optionId(index())}
                     type="button"
                     role="option"
-                    aria-selected={isSelected()}
-                    aria-disabled={opt.disabled}
+                    aria-selected={isSelected() ? "true" : "false"}
+                    aria-disabled={opt.disabled ? "true" : undefined}
                     disabled={opt.disabled}
                     onMouseDown={(e) => e.preventDefault()}
                     onMouseEnter={() => {

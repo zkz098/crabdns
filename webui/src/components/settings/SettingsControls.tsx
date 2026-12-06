@@ -1,4 +1,5 @@
-import { Show, type JSX } from "solid-js";
+import { Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { InfoTooltip } from "../InfoTooltip";
 
 export const INPUT_CLASS =
@@ -95,7 +96,7 @@ export function ToggleSwitch(props: ToggleSwitchProps) {
     <button
       type="button"
       role="switch"
-      aria-checked={props.checked}
+      aria-checked={props.checked ? "true" : "false"}
       aria-label={props.ariaLabel}
       onClick={() => props.onChange(!props.checked)}
       class={`relative inline-flex shrink-0 cursor-pointer rounded-full border-0 p-0.5 transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#171717]/30 dark:focus-visible:ring-[#ededed]/30 ${

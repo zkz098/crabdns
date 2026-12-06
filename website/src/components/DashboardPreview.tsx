@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, onSettled, Show } from "solid-js";
 import { translations, type Locale } from "../i18n/translations";
 
 interface DashboardPreviewProps {
@@ -42,7 +42,7 @@ export function DashboardPreview(props: DashboardPreviewProps) {
   let nextId = 6;
   let sampleIdx = 5;
 
-  onMount(() => {
+  onSettled(() => {
     const timer = setInterval(() => {
       const next = SAMPLE_QUERIES[sampleIdx % SAMPLE_QUERIES.length];
       sampleIdx += 1;
@@ -51,7 +51,7 @@ export function DashboardPreview(props: DashboardPreviewProps) {
       if (next.outcome === "Cached") setCachedQueries((n) => n + 1);
       setLogs((prev) => [{ ...next, id: nextId++ }, ...prev.slice(0, 4)]);
     }, 2400);
-    onCleanup(() => clearInterval(timer));
+    return () => clearInterval(timer);
   });
 
   const evaluateRule = (domain: string) => {

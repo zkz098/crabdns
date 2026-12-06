@@ -413,7 +413,9 @@ async fn test_multi_hop_iterative_sandbox_tcp_fallback_and_breaker() {
                     resp.add_answer(Record::from_rdata(
                         q.name().clone(),
                         300,
-                        RData::TXT(TXT::new(vec!["tcp-fallback-ok".to_string()])),
+                        RData::TXT(
+                            TXT::try_new(std::iter::once(b"tcp-fallback-ok".as_slice())).unwrap(),
+                        ),
                     ));
                     let wire = resp.to_vec().unwrap();
                     let prefix = u16::try_from(wire.len()).unwrap().to_be_bytes();

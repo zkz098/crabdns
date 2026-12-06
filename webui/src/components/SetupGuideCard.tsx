@@ -132,11 +132,14 @@ export function SetupGuideCard(props: SetupGuideCardProps) {
     return items;
   });
 
-  createEffect(() => {
-    if (!hostEdited()) {
-      setHost(defaultHost());
-    }
-  });
+  createEffect(
+    () => (hostEdited() ? null : defaultHost()),
+    (nextHost) => {
+      if (nextHost !== null) {
+        setHost(nextHost);
+      }
+    },
+  );
 
   async function copyText(key: string, value: string) {
     try {

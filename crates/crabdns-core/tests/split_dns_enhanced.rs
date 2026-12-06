@@ -96,7 +96,9 @@ async fn spawn_mock_udp(behavior: MockBehavior) -> (SocketAddr, Arc<AtomicUsize>
                                 resp.add_answer(Record::from_rdata(
                                     name,
                                     60,
-                                    RData::TXT(TXT::new(vec![txt.to_string()])),
+                                    RData::TXT(
+                                        TXT::try_new(std::iter::once(txt.as_bytes())).unwrap(),
+                                    ),
                                 ));
                             }
                         }

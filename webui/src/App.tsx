@@ -1,13 +1,4 @@
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  lazy,
-  onCleanup,
-  onMount,
-  Show,
-  Suspense,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, onSettled, Show, Loading } from "solid-js";
 import { apiFetch, setUnauthorizedHandler } from "./api/client";
 import { DashboardView } from "./components/DashboardView";
 import { Header } from "./components/Header";
@@ -611,20 +602,23 @@ export default function App() {
     () => updateAction() === "apply" || Boolean(updateStatus()?.busy),
   );
 
-  createEffect(() => {
-    if (!shouldConnectWs() || !shouldPollUpdateProgress() || wsConnected()) return;
-    let inFlight = false;
-    const timer = setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        await fetchUpdateStatus();
-      } finally {
-        inFlight = false;
-      }
-    }, 500);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => shouldConnectWs() && shouldPollUpdateProgress() && !wsConnected(),
+    (active) => {
+      if (!active) return;
+      let inFlight = false;
+      const timer = setInterval(async () => {
+        if (inFlight) return;
+        inFlight = true;
+        try {
+          await fetchUpdateStatus();
+        } finally {
+          inFlight = false;
+        }
+      }, 500);
+      return () => clearInterval(timer);
+    },
+  );
 
   async function checkUpdate() {
     if (updateAction() !== null || updateStatus()?.busy) return;
@@ -847,20 +841,23 @@ export default function App() {
     }
   }
 
-  createEffect(() => {
-    if (!shouldConnectWs() || !shouldPollSubscriptionProgress() || wsConnected()) return;
-    let inFlight = false;
-    const timer = setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
-      try {
-        await fetchSubscriptionProgress();
-      } finally {
-        inFlight = false;
-      }
-    }, 350);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => shouldConnectWs() && shouldPollSubscriptionProgress() && !wsConnected(),
+    (active) => {
+      if (!active) return;
+      let inFlight = false;
+      const timer = setInterval(async () => {
+        if (inFlight) return;
+        inFlight = true;
+        try {
+          await fetchSubscriptionProgress();
+        } finally {
+          inFlight = false;
+        }
+      }, 350);
+      return () => clearInterval(timer);
+    },
+  );
 
   async function refreshAllSubscriptions() {
     setRefreshingAll(true);
@@ -1218,13 +1215,16 @@ export default function App() {
     }
   }
 
-  createEffect(() => {
-    if (!shouldConnectWs() || !cfCdnStatus()?.testing || wsConnected()) return;
-    const timer = setInterval(() => {
-      void fetchCfCdnStatus();
-    }, 1500);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => shouldConnectWs() && Boolean(cfCdnStatus()?.testing) && !wsConnected(),
+    (active) => {
+      if (!active) return;
+      const timer = setInterval(() => {
+        void fetchCfCdnStatus();
+      }, 1500);
+      return () => clearInterval(timer);
+    },
+  );
 
   async function issueAcmeCertificate() {
     setIssuingAcme(true);
@@ -1789,8 +1789,8 @@ export default function App() {
     onSubscriptionProgress: (next) => setSubProgress(next),
   });
 
-  createEffect(() => {
-    if (shouldConnectWs()) {
+  createEffect(shouldConnectWs, (connect) => {
+    if (connect) {
       wsClient.connect();
     } else {
       wsClient.disconnect();
@@ -1798,14 +1798,16 @@ export default function App() {
     }
   });
 
-  createEffect(() => {
-    if (!shouldConnectWs()) return;
-    wsClient.setSubscription(desiredWsTopics(), appliedLogFilter());
-  });
+  createEffect(
+    () => (shouldConnectWs() ? ([desiredWsTopics(), appliedLogFilter()] as const) : null),
+    (sub) => {
+      if (!sub) return;
+      wsClient.setSubscription(sub[0], sub[1]);
+    },
+  );
 
   let wasPageVisible = pageVisible();
-  createEffect(() => {
-    const visible = pageVisible();
+  createEffect(pageVisible, (visible) => {
     const becameVisible = !wasPageVisible && visible;
     wasPageVisible = visible;
     if (becameVisible && shouldConnectWs() && tab() === "logs") {
@@ -1813,18 +1815,21 @@ export default function App() {
     }
   });
 
-  createEffect(() => {
-    if (!shouldConnectWs() || wsConnected() || !pageVisible()) return;
-    const timer = setInterval(() => {
-      void fetchBlockingStatus();
-      if (tab() === "dashboard") {
-        void fetchStats();
-      }
-    }, 5000);
-    onCleanup(() => clearInterval(timer));
-  });
+  createEffect(
+    () => shouldConnectWs() && !wsConnected() && pageVisible(),
+    (active) => {
+      if (!active) return;
+      const timer = setInterval(() => {
+        void fetchBlockingStatus();
+        if (tab() === "dashboard") {
+          void fetchStats();
+        }
+      }, 5000);
+      return () => clearInterval(timer);
+    },
+  );
 
-  onMount(() => {
+  onSettled(() => {
     setUnauthorizedHandler(() => {
       setAuthenticated(false);
     });
@@ -1844,22 +1849,22 @@ export default function App() {
       document.addEventListener("visibilitychange", handleVisibilityChange);
     }
 
-    onCleanup(() => {
+    return () => {
       setUnauthorizedHandler(null);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleVisibilityChange);
       }
       wsClient.disconnect();
-    });
+    };
   });
 
   return (
     <Show
       when={!setupChecked() || !setupStatus()?.setup_required}
       fallback={
-        <Suspense>
+        <Loading>
           <SetupWizardView status={setupStatus()!} onComplete={handleSetupComplete} />
-        </Suspense>
+        </Loading>
       }
     >
       <Show
@@ -1890,7 +1895,7 @@ export default function App() {
               />
             </Show>
 
-            <Suspense>
+            <Loading>
               <Show when={tab() === "diagnostics"}>
                 <DiagnosticsView onNavigateTab={(next) => handleSelectTab(next as TabKey)} />
               </Show>
@@ -2230,7 +2235,7 @@ export default function App() {
                   onRestartService={restartService}
                 />
               </Show>
-            </Suspense>
+            </Loading>
           </main>
 
           <MobileNav tab={tab()} onSelectTab={handleSelectTab} />
