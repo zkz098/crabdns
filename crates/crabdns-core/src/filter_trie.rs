@@ -268,29 +268,27 @@ impl FlatTrie {
         }
     }
 
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-
     /// Single-pass traversal across all 5 rule buckets (`ImportantAllow`, `ImportantBlock`,
-    /// `Allow`, `Rewrite`, `Block`).
-    pub(crate) fn match_label_ids_unified<'a>(
+    /// `Allow`, `Rewrite`, `Block`), looking up labels on-demand and stopping early on miss.
+    pub(crate) fn match_domain_unified<'a>(
         &'a self,
-        label_ids: &[Option<u32>],
+        interner: &LabelInterner,
         clean_domain: &str,
         ctx: &FilterQueryContext<'_>,
     ) -> [Option<&'a RuleMeta>; 5] {
         let mut best: [Option<&'a RuleMeta>; 5] = [None; 5];
-        if self.nodes.is_empty() || label_ids.is_empty() {
+        if self.nodes.is_empty() || clean_domain.is_empty() {
             return best;
         }
         let mut current_idx = 0_usize;
         let mut best_rewrite_qtype_hit = false;
-        let last_pos = label_ids.len() - 1;
+        let mut labels = clean_domain
+            .rsplit('.')
+            .filter(|s| !s.is_empty())
+            .peekable();
 
-        for (idx, maybe_id) in label_ids.iter().enumerate() {
-            let Some(label_id) = *maybe_id else {
+        while let Some(label) = labels.next() {
+            let Some(label_id) = interner.lookup(label) else {
                 break;
             };
             let Some(next_idx) = self.find_child(&self.nodes[current_idx], label_id) else {
@@ -301,7 +299,7 @@ impl FlatTrie {
             if node.rules_len == 0 {
                 continue;
             }
-            let is_exact = idx == last_pos;
+            let is_exact = labels.peek().is_none();
             let r_start = node.rules_start as usize;
             let r_end = r_start + node.rules_len as usize;
             for meta in &self.rules[r_start..r_end] {

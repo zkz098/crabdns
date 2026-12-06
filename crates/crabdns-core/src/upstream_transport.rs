@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -18,7 +17,10 @@ use crate::upstream_mux_pool::{
     CONN_POOL_IDLE_TTL, CONN_POOL_MAX_IDLE, MuxCheckoutGuard, QUIC_KEEP_ALIVE_INTERVAL,
     pooled_attempt_timeout,
 };
-pub(crate) use crate::upstream_mux_pool::{ConnPool, H3Session, MuxConnPool};
+pub(crate) use crate::upstream_mux_pool::{
+    ConnPool, H3Session, MuxConnPool, SharedQuicEndpoints, read_tcp_framed, send_tcp_framed,
+    tcp_roundtrip,
+};
 
 #[derive(Debug, Clone)]
 pub enum UpstreamEndpoint {
@@ -356,7 +358,7 @@ async fn send_doh_post(
         .post(url)
         .header("content-type", "application/dns-message")
         .header("accept", "application/dns-message")
-        .body(query_wire.to_vec())
+        .body(Bytes::copy_from_slice(query_wire))
         .send()
         .await
 }
@@ -525,9 +527,30 @@ pub(crate) async fn exchange_doq_addrs(
     server_name: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
+    exchange_doq_addrs_with_endpoints(None, client_config, addrs, pool, server_name, query_wire)
+        .await
+}
+
+pub(crate) async fn exchange_doq_addrs_with_endpoints(
+    endpoints: Option<&SharedQuicEndpoints>,
+    client_config: &quinn::ClientConfig,
+    addrs: &[SocketAddr],
+    pool: &MuxConnPool<quinn::Connection>,
+    server_name: &str,
+    query_wire: &[u8],
+) -> Result<Vec<u8>> {
     let mut last_err = CoreError::Upstream("no resolved socket addresses for DoQ".to_string());
     for &addr in addrs {
-        match exchange_doq_one(client_config, addr, pool, server_name, query_wire).await {
+        match exchange_doq_one(
+            endpoints,
+            client_config,
+            addr,
+            pool,
+            server_name,
+            query_wire,
+        )
+        .await
+        {
             Ok(resp) => return Ok(resp),
             Err(err) => last_err = err,
         }
@@ -536,26 +559,35 @@ pub(crate) async fn exchange_doq_addrs(
 }
 
 async fn exchange_doq_one(
+    endpoints: Option<&SharedQuicEndpoints>,
     client_config: &quinn::ClientConfig,
     addr: SocketAddr,
     pool: &MuxConnPool<quinn::Connection>,
     server_name: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
-    let bind_addr: SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0".parse().expect("valid v4 bind")
+    let conn = if let Some(eps) = endpoints {
+        let endpoint = eps.get_or_init(addr.is_ipv4()).await?;
+        endpoint
+            .connect_with(client_config.clone(), addr, server_name)
+            .map_err(|e| CoreError::Upstream(format!("DoQ connect setup failed: {e}")))?
+            .await
+            .map_err(|e| CoreError::Upstream(format!("DoQ handshake failed: {e}")))?
     } else {
-        "[::]:0".parse().expect("valid v6 bind")
+        let bind_addr: SocketAddr = if addr.is_ipv4() {
+            "0.0.0.0:0".parse().expect("valid v4 bind")
+        } else {
+            "[::]:0".parse().expect("valid v6 bind")
+        };
+        let mut endpoint = quinn::Endpoint::client(bind_addr)
+            .map_err(|e| CoreError::Upstream(format!("DoQ endpoint bind failed: {e}")))?;
+        endpoint.set_default_client_config(client_config.clone());
+        endpoint
+            .connect(addr, server_name)
+            .map_err(|e| CoreError::Upstream(format!("DoQ connect setup failed: {e}")))?
+            .await
+            .map_err(|e| CoreError::Upstream(format!("DoQ handshake failed: {e}")))?
     };
-    let mut endpoint = quinn::Endpoint::client(bind_addr)
-        .map_err(|e| CoreError::Upstream(format!("DoQ endpoint bind failed: {e}")))?;
-    endpoint.set_default_client_config(client_config.clone());
-
-    let conn = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| CoreError::Upstream(format!("DoQ connect setup failed: {e}")))?
-        .await
-        .map_err(|e| CoreError::Upstream(format!("DoQ handshake failed: {e}")))?;
 
     let resp = doq_roundtrip(&conn, query_wire).await?;
     pool.put(conn);
@@ -661,9 +693,40 @@ pub(crate) async fn exchange_h3_addrs(
     uri: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
+    exchange_h3_addrs_with_endpoints(
+        None,
+        client_config,
+        addrs,
+        pool,
+        server_name,
+        uri,
+        query_wire,
+    )
+    .await
+}
+
+pub(crate) async fn exchange_h3_addrs_with_endpoints(
+    endpoints: Option<&SharedQuicEndpoints>,
+    client_config: &quinn::ClientConfig,
+    addrs: &[SocketAddr],
+    pool: &MuxConnPool<H3Session>,
+    server_name: &str,
+    uri: &str,
+    query_wire: &[u8],
+) -> Result<Vec<u8>> {
     let mut last_err = CoreError::Upstream("no resolved socket addresses for DoH3".to_string());
     for &addr in addrs {
-        match exchange_h3_one(client_config, addr, pool, server_name, uri, query_wire).await {
+        match exchange_h3_one(
+            endpoints,
+            client_config,
+            addr,
+            pool,
+            server_name,
+            uri,
+            query_wire,
+        )
+        .await
+        {
             Ok(resp) => return Ok(resp),
             Err(err) => last_err = err,
         }
@@ -672,6 +735,7 @@ pub(crate) async fn exchange_h3_addrs(
 }
 
 async fn exchange_h3_one(
+    endpoints: Option<&SharedQuicEndpoints>,
     client_config: &quinn::ClientConfig,
     addr: SocketAddr,
     pool: &MuxConnPool<H3Session>,
@@ -679,20 +743,28 @@ async fn exchange_h3_one(
     uri: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
-    let bind_addr: SocketAddr = if addr.is_ipv4() {
-        "0.0.0.0:0".parse().expect("valid v4 bind")
+    let conn = if let Some(eps) = endpoints {
+        let endpoint = eps.get_or_init(addr.is_ipv4()).await?;
+        endpoint
+            .connect_with(client_config.clone(), addr, server_name)
+            .map_err(|e| CoreError::Upstream(format!("DoH3 connect setup failed: {e}")))?
+            .await
+            .map_err(|e| CoreError::Upstream(format!("DoH3 handshake failed: {e}")))?
     } else {
-        "[::]:0".parse().expect("valid v6 bind")
+        let bind_addr: SocketAddr = if addr.is_ipv4() {
+            "0.0.0.0:0".parse().expect("valid v4 bind")
+        } else {
+            "[::]:0".parse().expect("valid v6 bind")
+        };
+        let mut endpoint = quinn::Endpoint::client(bind_addr)
+            .map_err(|e| CoreError::Upstream(format!("DoH3 endpoint bind failed: {e}")))?;
+        endpoint.set_default_client_config(client_config.clone());
+        endpoint
+            .connect(addr, server_name)
+            .map_err(|e| CoreError::Upstream(format!("DoH3 connect setup failed: {e}")))?
+            .await
+            .map_err(|e| CoreError::Upstream(format!("DoH3 handshake failed: {e}")))?
     };
-    let mut endpoint = quinn::Endpoint::client(bind_addr)
-        .map_err(|e| CoreError::Upstream(format!("DoH3 endpoint bind failed: {e}")))?;
-    endpoint.set_default_client_config(client_config.clone());
-
-    let conn = endpoint
-        .connect(addr, server_name)
-        .map_err(|e| CoreError::Upstream(format!("DoH3 connect setup failed: {e}")))?
-        .await
-        .map_err(|e| CoreError::Upstream(format!("DoH3 handshake failed: {e}")))?;
 
     let h3_conn = h3_quinn::Connection::new(conn.clone());
     let (mut driver, mut send_request) = h3::client::new(h3_conn)
@@ -712,35 +784,6 @@ async fn exchange_h3_one(
         driver_closed,
     });
     Ok(resp)
-}
-
-pub(crate) async fn tcp_roundtrip<S: AsyncReadExt + AsyncWriteExt + Unpin>(
-    stream: &mut S,
-    query_wire: &[u8],
-) -> Result<Vec<u8>> {
-    send_tcp_framed(stream, query_wire).await?;
-    read_tcp_framed(stream).await
-}
-
-pub(crate) async fn send_tcp_framed<W: AsyncWriteExt + Unpin>(
-    writer: &mut W,
-    payload: &[u8],
-) -> Result<()> {
-    let len = u16::try_from(payload.len())
-        .map_err(|_| CoreError::Protocol("DNS message exceeds 65535 bytes".to_string()))?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-pub(crate) async fn read_tcp_framed<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
-    let mut len_buf = [0_u8; 2];
-    reader.read_exact(&mut len_buf).await?;
-    let len = usize::from(u16::from_be_bytes(len_buf));
-    let mut buf = vec![0_u8; len];
-    reader.read_exact(&mut buf).await?;
-    Ok(buf)
 }
 
 #[cfg(test)]

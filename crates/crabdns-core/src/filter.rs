@@ -409,30 +409,7 @@ impl RuleSet {
             };
         }
 
-        let mut stack_ids = [None; 32];
-        let mut heap_ids = Vec::new();
-        let mut count = 0_usize;
-        if !self.trie.is_empty() {
-            for label in clean.rsplit('.').filter(|s| !s.is_empty()) {
-                let id = self.interner.lookup(label);
-                if count < stack_ids.len() {
-                    stack_ids[count] = id;
-                    count += 1;
-                } else {
-                    if heap_ids.is_empty() {
-                        heap_ids.extend_from_slice(&stack_ids);
-                    }
-                    heap_ids.push(id);
-                }
-            }
-        }
-        let label_ids: &[Option<u32>] = if heap_ids.is_empty() {
-            &stack_ids[..count]
-        } else {
-            &heap_ids
-        };
-
-        let hits = self.trie.match_label_ids_unified(label_ids, clean, ctx);
+        let hits = self.trie.match_domain_unified(&self.interner, clean, ctx);
 
         if let Some(dec) = self.resolve_bucket(
             hits[RuleBucket::ImportantAllow as usize],

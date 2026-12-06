@@ -662,13 +662,20 @@ pub(crate) async fn handle_dns_stream_with_context<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(MAX_TCP_PIPELINE_INFLIGHT);
+    let (mut reader, writer) = tokio::io::split(stream);
+    let (resp_tx, resp_rx) = mpsc::channel::<Vec<u8>>(MAX_TCP_PIPELINE_INFLIGHT);
     let (write_err_tx, mut write_err_rx) = watch::channel(false);
 
     let reader_fut = async {
         let mut len_buf = [0_u8; 2];
         let mut len_read = 0_usize;
+        let mut query_buf = Vec::with_capacity(512);
+        let mut fast_resp = Vec::with_capacity(512);
+        let fast_ctx = QueryContext {
+            client_addr: peer,
+            protocol,
+            client_id: client_id.clone(),
+        };
         let mut inflight = JoinSet::new();
         let inflight_sem = Arc::new(Semaphore::new(MAX_TCP_PIPELINE_INFLIGHT));
         let conn_deadline = tokio::time::Instant::now() + MAX_TCP_CONN_LIFETIME;
@@ -702,12 +709,24 @@ where
             if len == 0 || len > 65_535 {
                 break;
             }
-            let mut query = vec![0_u8; len];
+            query_buf.resize(len, 0);
             if !matches!(
-                tokio::time::timeout(idle_timeout, reader.read_exact(&mut query)).await,
+                tokio::time::timeout(idle_timeout, reader.read_exact(&mut query_buf)).await,
                 Ok(Ok(_))
             ) {
                 break;
+            }
+
+            if pipeline.try_handle_fast_with_context(&query_buf, &fast_ctx, &mut fast_resp)
+                == UdpFastOutcome::Handled
+            {
+                if !fast_resp.is_empty() {
+                    let resp = std::mem::replace(&mut fast_resp, Vec::with_capacity(512));
+                    if resp_tx.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+                continue;
             }
 
             let permit_res = tokio::select! {
@@ -722,6 +741,7 @@ where
             let pipe = Arc::clone(&pipeline);
             let tx = resp_tx.clone();
             let cid = client_id.clone();
+            let query = query_buf.clone();
             inflight.spawn(async move {
                 let _permit = permit;
                 let ctx = QueryContext {
@@ -742,27 +762,36 @@ where
         drain_join_set(&mut inflight, GRACEFUL_DRAIN_TIMEOUT).await;
     };
 
-    let writer_fut = async {
-        let mut write_buf = Vec::with_capacity(514);
-        while let Some(resp) = resp_rx.recv().await {
-            let Ok(resp_len) = u16::try_from(resp.len()) else {
-                continue;
-            };
-            write_buf.clear();
-            write_buf.extend_from_slice(&resp_len.to_be_bytes());
-            write_buf.extend_from_slice(&resp);
-            let write_res = tokio::time::timeout(idle_timeout, async {
-                writer.write_all(&write_buf).await?;
-                writer.flush().await
-            })
-            .await;
-            if !matches!(write_res, Ok(Ok(()))) {
-                let _ = write_err_tx.send(true);
-                break;
-            }
-        }
-    };
+    let writer_fut = write_dns_stream_responses(writer, resp_rx, write_err_tx, idle_timeout);
 
     tokio::join!(reader_fut, writer_fut);
     Ok(())
+}
+
+async fn write_dns_stream_responses<W>(
+    mut writer: W,
+    mut resp_rx: mpsc::Receiver<Vec<u8>>,
+    write_err_tx: watch::Sender<bool>,
+    idle_timeout: Duration,
+) where
+    W: AsyncWrite + Unpin,
+{
+    let mut write_buf = Vec::with_capacity(514);
+    while let Some(resp) = resp_rx.recv().await {
+        let Ok(resp_len) = u16::try_from(resp.len()) else {
+            continue;
+        };
+        write_buf.clear();
+        write_buf.extend_from_slice(&resp_len.to_be_bytes());
+        write_buf.extend_from_slice(&resp);
+        let write_res = tokio::time::timeout(idle_timeout, async {
+            writer.write_all(&write_buf).await?;
+            writer.flush().await
+        })
+        .await;
+        if !matches!(write_res, Ok(Ok(()))) {
+            let _ = write_err_tx.send(true);
+            break;
+        }
+    }
 }

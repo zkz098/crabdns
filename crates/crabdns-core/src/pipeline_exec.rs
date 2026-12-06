@@ -20,13 +20,15 @@ use crate::filter::{FilterAction, FilterDecision};
 use crate::filter_rules::FilterQueryContext;
 use crate::lan::{build_ddr_response, build_hosts_response, is_ddr_query, is_private_ptr_domain};
 use crate::pipeline::{DnsPipeline, QueryContext, QueryOutcome, QueryProtocol};
+use crate::pipeline_fast::UdpFastOutcome;
 use crate::pipeline_types::{ExchangeError, LogMeta, PolicyFlags};
-use crate::security::{build_rfc8482_any_response, contains_rebinding_ip_msg};
+use crate::security::build_rfc8482_any_response;
 use crate::singleflight::FlightRole;
 use crate::split_dns_exec::ResolvedUpstreamRoute;
 use crate::upstream::UpstreamPool;
 use crate::wire::{
-    build_blocked_response, build_error_response, build_rewrite_response, extract_answer_summaries,
+    blocked_answer_summaries, build_blocked_response, build_error_response, build_rewrite_response,
+    extract_answer_summaries,
 };
 
 struct LatencyRecorder<'a> {
@@ -63,6 +65,12 @@ impl DnsPipeline {
         raw_query: &[u8],
         mut ctx: QueryContext,
     ) -> Result<Vec<u8>> {
+        let mut fast_out = Vec::new();
+        if self.try_handle_fast_with_context(raw_query, &ctx, &mut fast_out)
+            == UdpFastOutcome::Handled
+        {
+            return Ok(fast_out);
+        }
         ctx.client_addr = crate::normalize_socket_addr(ctx.client_addr);
         let start = Instant::now();
         let _latency_recorder = LatencyRecorder {
@@ -483,7 +491,7 @@ impl DnsPipeline {
                     decision.matched_list.clone(),
                     None,
                     rcode,
-                    extract_answer_summaries(&resp),
+                    blocked_answer_summaries(flags.block_mode, meta.qtype),
                 );
                 Ok(Some(resp))
             }
@@ -502,111 +510,6 @@ impl DnsPipeline {
             }
             FilterAction::Block | FilterAction::Allow => Ok(None),
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn try_serve_from_cache(
-        &self,
-        request: &Message,
-        raw_query: &[u8],
-        meta: &LogMeta,
-        policy: Option<&ResolvedClientPolicy>,
-        upstream: &Arc<UpstreamPool>,
-        use_recursor: bool,
-        cache_key: &CacheKey,
-        decision: &FilterDecision,
-        flags: PolicyFlags,
-    ) -> Result<Option<Vec<u8>>> {
-        let cache = self.cache.load();
-        let Some(hit) = cache.get(cache_key, request.id) else {
-            return Ok(None);
-        };
-
-        if hit.needs_refresh {
-            let refresh_wire = Self::build_upstream_query(
-                request,
-                raw_query,
-                cache_key.ecs_subnet,
-                flags.dnssec_on,
-            );
-            let recursor = if use_recursor {
-                self.recursor.load_full()
-            } else {
-                None
-            };
-            self.spawn_background_refresh(
-                Arc::clone(upstream),
-                recursor,
-                refresh_wire,
-                cache_key.clone(),
-                flags.dnssec_on,
-                flags.client_wants_do,
-            );
-        }
-
-        let parsed_hit = Message::from_vec(&hit.wire_bytes).ok();
-
-        if !flags.blocking_disabled
-            && !flags.explicitly_allowed
-            && flags.dns_rebinding_on
-            && let Some(ref resp_msg) = parsed_hit
-            && contains_rebinding_ip_msg(resp_msg)
-        {
-            let (blocked_bytes, rcode) =
-                build_blocked_response(request, meta.qtype, flags.block_mode)?;
-            let blocked_bytes = self.maybe_attach_ede(
-                request,
-                blocked_bytes,
-                EDE_PROHIBITED,
-                Some("DNS rebinding protection"),
-            );
-            self.emit_log(
-                meta,
-                QueryOutcome::Blocked,
-                Some("security:dns-rebinding".to_string()),
-                Some("security".to_string()),
-                Some("cache".to_string()),
-                rcode,
-                extract_answer_summaries(&blocked_bytes),
-            );
-            return Ok(Some(blocked_bytes));
-        }
-
-        if !flags.blocking_disabled
-            && !flags.explicitly_allowed
-            && flags.cname_cloaking_on
-            && let Some(ref resp_msg) = parsed_hit
-            && let Some(blk) =
-                self.check_cname_cloaking_msg(policy, meta, request, resp_msg, flags.block_mode)?
-        {
-            self.emit_log(
-                meta,
-                QueryOutcome::Blocked,
-                Some(blk.rule),
-                blk.list,
-                Some("cache".to_string()),
-                blk.rcode,
-                extract_answer_summaries(&blk.bytes),
-            );
-            return Ok(Some(blk.bytes));
-        }
-
-        let resp = self
-            .post_process_and_log(
-                request,
-                meta,
-                upstream,
-                use_recursor,
-                flags,
-                hit.wire_bytes,
-                parsed_hit,
-                QueryOutcome::Cached,
-                decision.matched_rule.clone(),
-                decision.matched_list.clone(),
-                "cache".to_string(),
-            )
-            .await?;
-        Ok(Some(resp))
     }
 
     fn enforce_acl(&self, request: &Message, meta: &LogMeta) -> Result<Option<Vec<u8>>> {

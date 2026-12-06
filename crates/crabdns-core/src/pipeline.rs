@@ -49,6 +49,7 @@ pub(crate) use crate::pipeline_types::{
 
 type SplitClientPolicyCache =
     DashMap<(u64, u64), (Arc<CompiledUpstreamPolicy>, Arc<str>), RandomState>;
+type InflightResult = (Arc<[u8]>, Arc<str>);
 
 pub struct DnsPipeline {
     pub(crate) filter: Arc<FilterEngine>,
@@ -63,7 +64,7 @@ pub struct DnsPipeline {
     pub(crate) clients: ArcSwap<ClientRegistry>,
     pub(crate) name_resolver: Arc<ClientNameResolver>,
     pub(crate) rdns_enabled: AtomicBool,
-    pub(crate) inflight: Arc<Singleflight<CacheKey, (Vec<u8>, String)>>,
+    pub(crate) inflight: Arc<Singleflight<CacheKey, InflightResult>>,
     pub(crate) refresh_limiter: Arc<Semaphore>,
     pub(crate) block_mode: AtomicU8,
     pub(crate) cname_cloaking: AtomicBool,

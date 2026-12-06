@@ -142,16 +142,19 @@ pub fn spawn_log_sink(
 
         loop {
             tokio::select! {
-                maybe_event = rx.recv() => {
-                    if let Some(event) = maybe_event {
-                        let _ = live_tx.send(event.clone());
-                        buffer.push(event);
-                        if buffer.len() >= FLUSH_BATCH_CAPACITY {
-                            flush_buffer(&storage, &mut buffer, &mut backoff).await;
-                        }
-                    } else {
+                count = rx.recv_many(&mut buffer, FLUSH_BATCH_CAPACITY) => {
+                    if count == 0 {
                         flush_buffer(&storage, &mut buffer, &mut backoff).await;
                         break;
+                    }
+                    if live_tx.receiver_count() > 0 {
+                        let start = buffer.len() - count;
+                        for event in &buffer[start..] {
+                            let _ = live_tx.send(event.clone());
+                        }
+                    }
+                    if buffer.len() >= FLUSH_BATCH_CAPACITY {
+                        flush_buffer(&storage, &mut buffer, &mut backoff).await;
                     }
                 }
                 _ = interval.tick() => {

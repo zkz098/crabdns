@@ -9,9 +9,11 @@ use hickory_proto::rr::{RData, RecordType};
 use crate::cache::{CacheKey, DnsCache, patch_tx_id};
 use crate::clients::{ClientRegistry, ResolvedClientPolicy};
 use crate::config::BlockMode;
-use crate::edns::{EDE_DNSSEC_BOGUS, EDE_NO_REACHABLE_AUTHORITY, EDE_STALE_ANSWER, EcsConfig};
+use crate::edns::{
+    EDE_DNSSEC_BOGUS, EDE_NO_REACHABLE_AUTHORITY, EDE_PROHIBITED, EDE_STALE_ANSWER, EcsConfig,
+};
 use crate::error::Result;
-use crate::filter::FilterAction;
+use crate::filter::{FilterAction, FilterDecision};
 use crate::filter_rules::FilterQueryContext;
 use crate::pipeline::{DnsPipeline, QueryEvent, QueryOutcome};
 use crate::pipeline_types::{ExchangeError, FastLogMeta, LogMeta, PolicyFlags};
@@ -19,7 +21,10 @@ use crate::security::contains_rebinding_ip_msg;
 use crate::singleflight::{FlightGuard, FlightReceiver, wait_follower};
 use crate::split_dns_exec::ResolvedUpstreamRoute;
 use crate::upstream::UpstreamPool;
-use crate::wire::{build_blocked_response, build_error_response, compute_response_cache_ttl};
+use crate::wire::{
+    blocked_answer_summaries, build_blocked_response, build_error_response,
+    compute_response_cache_ttl,
+};
 
 pub(crate) struct CnameBlock {
     pub bytes: Vec<u8>,
@@ -82,6 +87,42 @@ impl DnsPipeline {
         dnssec_on: bool,
         client_wants_do: bool,
     ) {
+        self.spawn_background_refresh_inner(
+            upstream,
+            recursor,
+            query_wire,
+            None,
+            key,
+            dnssec_on,
+            client_wants_do,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_background_refresh_raw_ecs(
+        &self,
+        upstream: Arc<UpstreamPool>,
+        recursor: Option<Arc<crate::recursor::BuiltinRecursor>>,
+        raw_query: Vec<u8>,
+        ecs_subnet: Option<(std::net::IpAddr, u8)>,
+        key: CacheKey,
+    ) {
+        self.spawn_background_refresh_inner(
+            upstream, recursor, raw_query, ecs_subnet, key, false, false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_background_refresh_inner(
+        &self,
+        upstream: Arc<UpstreamPool>,
+        recursor: Option<Arc<crate::recursor::BuiltinRecursor>>,
+        mut query_wire: Vec<u8>,
+        ecs_subnet_for_raw: Option<(std::net::IpAddr, u8)>,
+        key: CacheKey,
+        dnssec_on: bool,
+        client_wants_do: bool,
+    ) {
         let cache = self.cache.load_full();
         let Ok(permit) = Arc::clone(&self.refresh_limiter).try_acquire_owned() else {
             cache.clear_refresh_inflight(&key);
@@ -98,6 +139,11 @@ impl DnsPipeline {
         );
         tokio::spawn(async move {
             let _permit = permit;
+            if let Some(subnet) = ecs_subnet_for_raw
+                && let Ok(req) = Message::from_vec(&query_wire)
+            {
+                query_wire = Self::build_upstream_query(&req, &query_wire, Some(subnet), dnssec_on);
+            }
             let mut guard = RefreshGuard {
                 cache,
                 key,
@@ -206,9 +252,9 @@ impl DnsPipeline {
             timestamp: Utc::now(),
             client_ip: meta.client_addr.ip().to_string(),
             client_name: meta.client_name.map(str::to_string),
-            client_id: None,
+            client_id: meta.client_id.map(str::to_string),
             profile_id: meta.profile_id.map(str::to_string),
-            protocol: crate::pipeline::QueryProtocol::Udp,
+            protocol: meta.protocol,
             domain: meta.domain.to_string(),
             qtype: qtype_to_string(meta.qtype),
             outcome,
@@ -284,7 +330,7 @@ impl DnsPipeline {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) async fn run_singleflight_leader(
         &self,
-        guard: FlightGuard<CacheKey, (Vec<u8>, String)>,
+        guard: FlightGuard<CacheKey, (Arc<[u8]>, Arc<str>)>,
         request: &Message,
         raw_query: &[u8],
         upstream_query: &[u8],
@@ -356,7 +402,10 @@ impl DnsPipeline {
                     let cache = self.cache.load();
                     let _ = cache_upstream_response_msg(&cache, cache_key, &resp_bytes, msg);
                 }
-                guard.complete(Ok((resp_bytes.clone(), upstream_label.clone())));
+                guard.complete(Ok((
+                    Arc::from(resp_bytes.as_slice()),
+                    Arc::from(upstream_label.as_str()),
+                )));
                 Ok((resp_bytes, upstream_label, parsed))
             }
             Err(ExchangeError::DnssecBogus(label)) => {
@@ -402,7 +451,7 @@ impl DnsPipeline {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn handle_upstream_failed_with_ede(
         &self,
-        guard: FlightGuard<CacheKey, (Vec<u8>, String)>,
+        guard: FlightGuard<CacheKey, (Arc<[u8]>, Arc<str>)>,
         request: &Message,
         meta: &LogMeta,
         cache_key: &CacheKey,
@@ -421,7 +470,10 @@ impl DnsPipeline {
                 Some("Stale answer served after upstream failure"),
             );
             let parsed = Message::from_vec(&resp_with_ede).ok();
-            guard.complete(Ok((resp_with_ede.clone(), "cache:stale".to_string())));
+            guard.complete(Ok((
+                Arc::from(resp_with_ede.as_slice()),
+                Arc::from("cache:stale"),
+            )));
             return Ok((resp_with_ede, "cache:stale".to_string(), parsed));
         }
         tracing::warn!(domain = %meta.domain, error = %err, "all upstreams failed");
@@ -444,7 +496,7 @@ impl DnsPipeline {
         &self,
         request: &Message,
         meta: &LogMeta,
-        rx: FlightReceiver<(Vec<u8>, String)>,
+        rx: FlightReceiver<(Arc<[u8]>, Arc<str>)>,
         query_budget: Duration,
     ) -> std::result::Result<(Vec<u8>, String, Option<Message>), Result<Vec<u8>>> {
         let wait_budget = query_budget.saturating_add(Duration::from_secs(1));
@@ -453,10 +505,11 @@ impl DnsPipeline {
             Err(_) => Err("singleflight wait deadline exceeded".to_string()),
         };
         match wait_res {
-            Ok((mut bytes, label)) => {
+            Ok((bytes_arc, label_arc)) => {
+                let mut bytes = bytes_arc.to_vec();
                 patch_tx_id(&mut bytes, request.id);
                 let parsed = Message::from_vec(&bytes).ok();
-                Ok((bytes, label, parsed))
+                Ok((bytes, label_arc.to_string(), parsed))
             }
             Err(err_msg) => {
                 let (matched_rule, matched_list, upstream_opt) =
@@ -481,5 +534,145 @@ impl DnsPipeline {
                 Err(build_error_response(request, ResponseCode::ServFail))
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) async fn try_serve_from_cache(
+        &self,
+        request: &Message,
+        raw_query: &[u8],
+        meta: &LogMeta,
+        policy: Option<&ResolvedClientPolicy>,
+        upstream: &Arc<UpstreamPool>,
+        use_recursor: bool,
+        cache_key: &CacheKey,
+        decision: &FilterDecision,
+        flags: PolicyFlags,
+    ) -> Result<Option<Vec<u8>>> {
+        let cache = self.cache.load();
+        let mut wire_bytes = Vec::new();
+        let Some((entry, _is_stale, needs_refresh)) =
+            cache.get_entry_into(cache_key, request.id, &mut wire_bytes)
+        else {
+            return Ok(None);
+        };
+
+        if needs_refresh {
+            let refresh_wire = Self::build_upstream_query(
+                request,
+                raw_query,
+                cache_key.ecs_subnet,
+                flags.dnssec_on,
+            );
+            let recursor = if use_recursor {
+                self.recursor.load_full()
+            } else {
+                None
+            };
+            self.spawn_background_refresh(
+                Arc::clone(upstream),
+                recursor,
+                refresh_wire,
+                cache_key.clone(),
+                flags.dnssec_on,
+                flags.client_wants_do,
+            );
+        }
+
+        if !flags.blocking_disabled
+            && !flags.explicitly_allowed
+            && flags.dns_rebinding_on
+            && entry.has_rebinding_ip
+        {
+            let (blocked_bytes, rcode) =
+                build_blocked_response(request, meta.qtype, flags.block_mode)?;
+            let blocked_bytes = self.maybe_attach_ede(
+                request,
+                blocked_bytes,
+                EDE_PROHIBITED,
+                Some("DNS rebinding protection"),
+            );
+            self.emit_log(
+                meta,
+                QueryOutcome::Blocked,
+                Some("security:dns-rebinding".to_string()),
+                Some("security".to_string()),
+                Some("cache".to_string()),
+                rcode,
+                blocked_answer_summaries(flags.block_mode, meta.qtype),
+            );
+            return Ok(Some(blocked_bytes));
+        }
+
+        if !flags.blocking_disabled
+            && !flags.explicitly_allowed
+            && flags.cname_cloaking_on
+            && !entry.cname_targets.is_empty()
+        {
+            let empty_tags: &[String] = &[];
+            for target in &entry.cname_targets {
+                let ctx = FilterQueryContext {
+                    domain: target,
+                    qtype: Some(meta.qtype),
+                    client_ip: Some(meta.client_addr.ip()),
+                    client_id: meta.client_id.as_deref(),
+                    client_name: meta.client_name.as_deref(),
+                    client_tags: policy.map_or(empty_tags, |p| p.tags.as_slice()),
+                };
+                let dec = ClientRegistry::evaluate_domain_with_context(policy, &self.filter, &ctx);
+                if dec.action == FilterAction::Block {
+                    let (bytes, rcode) =
+                        build_blocked_response(request, meta.qtype, flags.block_mode)?;
+                    let rule = dec
+                        .matched_rule
+                        .unwrap_or_else(|| format!("cname:{target}"));
+                    self.emit_log(
+                        meta,
+                        QueryOutcome::Blocked,
+                        Some(rule),
+                        dec.matched_list,
+                        Some("cache".to_string()),
+                        rcode,
+                        blocked_answer_summaries(flags.block_mode, meta.qtype),
+                    );
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+
+        let needs_post_parse = flags.cf_cdn_on
+            || flags.svcb_strip_ech
+            || flags.svcb_strip_hints
+            || (flags.dns64_on && meta.qtype == RecordType::AAAA);
+        if !needs_post_parse {
+            self.emit_log(
+                meta,
+                QueryOutcome::Cached,
+                decision.matched_rule.clone(),
+                decision.matched_list.clone(),
+                Some("cache".to_string()),
+                entry.rcode_str,
+                entry.answer_summaries.to_vec(),
+            );
+            return Ok(Some(wire_bytes));
+        }
+
+        let parsed_hit = Message::from_vec(&wire_bytes).ok();
+        let resp = self
+            .post_process_and_log(
+                request,
+                meta,
+                upstream,
+                use_recursor,
+                flags,
+                wire_bytes,
+                parsed_hit,
+                QueryOutcome::Cached,
+                decision.matched_rule.clone(),
+                decision.matched_list.clone(),
+                "cache".to_string(),
+            )
+            .await?;
+        Ok(Some(resp))
     }
 }

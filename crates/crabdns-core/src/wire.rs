@@ -261,6 +261,18 @@ pub fn compute_response_cache_ttl(msg: &Message) -> Option<u32> {
     Some(ans_min_ttl.unwrap_or(DEFAULT_CACHE_TTL_SECS))
 }
 
+/// Returns concise answer summaries for a blocked response without re-parsing wire bytes.
+pub(crate) fn blocked_answer_summaries(mode: BlockMode, qtype: RecordType) -> Vec<String> {
+    if mode == BlockMode::ZeroIp {
+        match qtype {
+            RecordType::A => return vec!["0.0.0.0".to_string()],
+            RecordType::AAAA => return vec!["::".to_string()],
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
 /// Formats concise human-readable summaries of DNS answer records for query logging.
 pub fn extract_answer_summaries(wire: &[u8]) -> Vec<String> {
     let Ok(msg) = Message::from_vec(wire) else {

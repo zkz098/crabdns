@@ -18,10 +18,11 @@ use crate::upstream_proxy::{ParsedProxy, exchange_endpoint_via_proxy};
 pub use crate::upstream_transport::UpstreamEndpoint;
 pub use crate::upstream_transport::UpstreamStatus;
 use crate::upstream_transport::{
-    ConnPool, H3Session, MuxConnPool, UdpSocketPool, build_doh_http_client,
-    build_doq_client_config, build_h3_client_config, exchange_doh, exchange_doq_addrs,
-    exchange_dot_addrs, exchange_h3_addrs, exchange_tcp_pooled, exchange_udp, is_udp_truncated,
-    try_exchange_doq_pooled, try_exchange_dot_pooled, try_exchange_h3_pooled,
+    ConnPool, H3Session, MuxConnPool, SharedQuicEndpoints, UdpSocketPool, build_doh_http_client,
+    build_doq_client_config, build_h3_client_config, exchange_doh,
+    exchange_doq_addrs_with_endpoints, exchange_dot_addrs, exchange_h3_addrs_with_endpoints,
+    exchange_tcp_pooled, exchange_udp, is_udp_truncated, try_exchange_doq_pooled,
+    try_exchange_dot_pooled, try_exchange_h3_pooled,
 };
 pub(crate) use crate::upstream_transport::{
     endpoint_label, read_tcp_framed, send_tcp_framed, split_host_port,
@@ -48,6 +49,7 @@ pub struct UpstreamPool {
     tls_connector: TlsConnector,
     doq_client_config: quinn::ClientConfig,
     h3_client_config: quinn::ClientConfig,
+    quic_endpoints: SharedQuicEndpoints,
     proxy: Option<ParsedProxy>,
 }
 
@@ -158,6 +160,7 @@ impl UpstreamPool {
             tls_connector,
             doq_client_config,
             h3_client_config,
+            quic_endpoints: SharedQuicEndpoints::default(),
             proxy,
         })
     }
@@ -429,7 +432,8 @@ impl UpstreamPool {
                 }
                 let (host, port) = split_host_port(addr, 853);
                 let addrs = self.bootstrap.resolve_socket_addrs(&host, port).await?;
-                exchange_doq_addrs(
+                exchange_doq_addrs_with_endpoints(
+                    Some(&self.quic_endpoints),
                     &self.doq_client_config,
                     &addrs,
                     &self.doq_pools[idx],
@@ -445,7 +449,8 @@ impl UpstreamPool {
                     return Ok(resp);
                 }
                 let addrs = self.bootstrap.resolve_socket_addrs(host, *port).await?;
-                exchange_h3_addrs(
+                exchange_h3_addrs_with_endpoints(
+                    Some(&self.quic_endpoints),
                     &self.h3_client_config,
                     &addrs,
                     &self.h3_pools[idx],

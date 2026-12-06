@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 
 use crate::acl::AclDecision;
@@ -14,12 +13,12 @@ use crate::edns::resolve_ecs_subnet;
 use crate::filter::{FilterAction, FilterDecision};
 use crate::filter_rules::FilterQueryContext;
 use crate::lan::{is_ddr_query, is_local_domain, is_private_ptr_domain};
-use crate::pipeline::{DnsPipeline, QueryOutcome, QueryProtocol};
+use crate::pipeline::{DnsPipeline, QueryContext, QueryOutcome, QueryProtocol};
 use crate::pipeline_types::FastLogMeta;
 use crate::rrl::{RrlDecision, classify_response_category};
 use crate::safesearch::match_safesearch;
 use crate::upstream::UpstreamPool;
-use crate::wire::extract_answer_summaries;
+use crate::wire::blocked_answer_summaries;
 use crate::wire_fast::{
     FastQuery, apply_udp_tc_in_place, parse_fast_query, write_blocked_wire_response,
     write_refused_wire_response,
@@ -44,8 +43,24 @@ impl DnsPipeline {
         client_addr: SocketAddr,
         out: &mut Vec<u8>,
     ) -> UdpFastOutcome {
-        let client_addr = crate::normalize_socket_addr(client_addr);
-        if self.fast_path_bypassed() || self.is_trusted_forwarder(client_addr.ip()) {
+        let ctx = QueryContext {
+            client_addr,
+            protocol: QueryProtocol::Udp,
+            client_id: None,
+        };
+        self.try_handle_fast_with_context(raw_query, &ctx, out)
+    }
+
+    /// Attempts to handle a DNS query synchronously on the fast path across any protocol
+    /// without spawning a Tokio task or constructing `hickory_proto::op::Message`.
+    pub fn try_handle_fast_with_context(
+        &self,
+        raw_query: &[u8],
+        ctx: &QueryContext,
+        out: &mut Vec<u8>,
+    ) -> UdpFastOutcome {
+        let client_addr = crate::normalize_socket_addr(ctx.client_addr);
+        if self.fast_path_bypassed(ctx.protocol) || self.is_trusted_forwarder(client_addr.ip()) {
             return UdpFastOutcome::NeedsAsync;
         }
         let Some(q) = parse_fast_query(raw_query) else {
@@ -59,7 +74,8 @@ impl DnsPipeline {
         let clean_domain = q.clean_domain();
         let qtype = RecordType::from(q.qtype);
 
-        let (policy, unconfigured_name) = self.resolve_fast_client(client_addr.ip());
+        let (policy, unconfigured_name) =
+            self.resolve_fast_client(client_addr.ip(), ctx.client_id.as_deref());
         let client_name = policy
             .as_deref()
             .map(|p| p.client_name.as_str())
@@ -67,7 +83,9 @@ impl DnsPipeline {
         let meta = FastLogMeta {
             client_addr,
             client_name,
+            client_id: ctx.client_id.as_deref(),
             profile_id: policy.as_deref().map(|p| p.profile_id.as_str()),
+            protocol: ctx.protocol,
             domain: clean_domain,
             qtype,
             start,
@@ -104,7 +122,7 @@ impl DnsPipeline {
                 );
                 let elapsed_us = self.record_fast_latency(start);
                 if self.log_tx.is_some() {
-                    let summaries = extract_answer_summaries(out);
+                    let summaries = blocked_answer_summaries(block_mode, qtype);
                     self.emit_fast_log(
                         &meta,
                         QueryOutcome::Blocked,
@@ -116,7 +134,9 @@ impl DnsPipeline {
                         elapsed_us,
                     );
                 }
-                self.finalize_udp_fast_out(client_addr.ip(), clean_domain, &q, out);
+                if ctx.protocol == QueryProtocol::Udp {
+                    self.finalize_udp_fast_out(client_addr.ip(), clean_domain, &q, out);
+                }
                 return UdpFastOutcome::Handled;
             }
             FilterAction::Rewrite(_) => return UdpFastOutcome::NeedsAsync,
@@ -150,9 +170,9 @@ impl DnsPipeline {
     }
 
     #[inline]
-    fn fast_path_bypassed(&self) -> bool {
-        self.dns_cookies.is_enabled()
-            || self.dns_cookies.require_valid()
+    fn fast_path_bypassed(&self, protocol: QueryProtocol) -> bool {
+        (protocol == QueryProtocol::Udp
+            && (self.dns_cookies.is_enabled() || self.dns_cookies.require_valid()))
             || self.dnssec_enabled.load(Ordering::Relaxed)
             || self.dns64_enabled.load(Ordering::Relaxed)
     }
@@ -219,8 +239,9 @@ impl DnsPipeline {
     fn resolve_fast_client(
         &self,
         client_ip: IpAddr,
+        cid: Option<&str>,
     ) -> (Option<Arc<ResolvedClientPolicy>>, Option<String>) {
-        let policy = self.match_client_policy(client_ip, None);
+        let policy = self.match_client_policy(client_ip, cid);
         let unconfigured_name =
             if policy.is_none() && (self.log_tx.is_some() || self.filter.has_client_conditions()) {
                 self.resolve_unconfigured_client_name(client_ip).0
@@ -257,7 +278,9 @@ impl DnsPipeline {
                 elapsed_us,
             );
         }
-        self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+        if meta.protocol == QueryProtocol::Udp {
+            self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+        }
         true
     }
 
@@ -274,7 +297,7 @@ impl DnsPipeline {
             domain: clean_domain,
             qtype: Some(qtype),
             client_ip: Some(client_ip),
-            client_id: None,
+            client_id: meta.client_id,
             client_name: meta.client_name,
             client_tags: policy.map_or(empty_tags, |p| p.tags.as_slice()),
         };
@@ -347,7 +370,7 @@ impl DnsPipeline {
     ) -> bool {
         let route = self.resolve_fast_route_for_query(
             Some(meta.client_addr.ip()),
-            Some(QueryProtocol::Udp),
+            Some(meta.protocol),
             policy,
             meta.domain,
             meta.qtype,
@@ -430,7 +453,9 @@ impl DnsPipeline {
             block_mode,
             out,
         ) {
-            self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+            if meta.protocol == QueryProtocol::Udp {
+                self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+            }
             return true;
         }
 
@@ -447,7 +472,9 @@ impl DnsPipeline {
                 elapsed_us,
             );
         }
-        self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+        if meta.protocol == QueryProtocol::Udp {
+            self.finalize_udp_fast_out(meta.client_addr.ip(), q.clean_domain(), q, out);
+        }
         true
     }
 
@@ -459,22 +486,12 @@ impl DnsPipeline {
         recursor: Option<Arc<crate::recursor::BuiltinRecursor>>,
         cache_key: CacheKey,
     ) {
-        let refresh_wire = if let Some(subnet) = ecs_subnet {
-            if let Ok(req) = Message::from_vec(raw_query) {
-                Self::build_upstream_query(&req, raw_query, Some(subnet), false)
-            } else {
-                raw_query.to_vec()
-            }
-        } else {
-            raw_query.to_vec()
-        };
-        self.spawn_background_refresh(
+        self.spawn_background_refresh_raw_ecs(
             Arc::clone(upstream),
             recursor,
-            refresh_wire,
+            raw_query.to_vec(),
+            ecs_subnet,
             cache_key,
-            false,
-            false,
         );
     }
 
@@ -506,7 +523,7 @@ impl DnsPipeline {
             );
             let elapsed_us = self.record_fast_latency(meta.start);
             if self.log_tx.is_some() {
-                let summaries = extract_answer_summaries(out);
+                let summaries = blocked_answer_summaries(block_mode, meta.qtype);
                 self.emit_fast_log(
                     meta,
                     QueryOutcome::Blocked,
@@ -531,7 +548,7 @@ impl DnsPipeline {
                     domain: target,
                     qtype: Some(meta.qtype),
                     client_ip: Some(meta.client_addr.ip()),
-                    client_id: None,
+                    client_id: meta.client_id,
                     client_name: meta.client_name,
                     client_tags: policy.map_or(empty_tags, |p| p.tags.as_slice()),
                 };
@@ -549,7 +566,7 @@ impl DnsPipeline {
                         let rule = dec
                             .matched_rule
                             .unwrap_or_else(|| format!("cname:{target}"));
-                        let summaries = extract_answer_summaries(out);
+                        let summaries = blocked_answer_summaries(block_mode, meta.qtype);
                         self.emit_fast_log(
                             meta,
                             QueryOutcome::Blocked,

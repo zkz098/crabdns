@@ -1,8 +1,34 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::error::{CoreError, Result};
+
+#[derive(Default)]
+pub(crate) struct SharedQuicEndpoints {
+    v4: tokio::sync::OnceCell<quinn::Endpoint>,
+    v6: tokio::sync::OnceCell<quinn::Endpoint>,
+}
+
+impl SharedQuicEndpoints {
+    pub(crate) async fn get_or_init(&self, is_ipv4: bool) -> Result<&quinn::Endpoint> {
+        let cell = if is_ipv4 { &self.v4 } else { &self.v6 };
+        cell.get_or_try_init(|| async move {
+            let bind_addr: SocketAddr = if is_ipv4 {
+                "0.0.0.0:0".parse().expect("valid v4 bind")
+            } else {
+                "[::]:0".parse().expect("valid v6 bind")
+            };
+            quinn::Endpoint::client(bind_addr)
+                .map_err(|e| CoreError::Upstream(format!("QUIC endpoint bind failed: {e}")))
+        })
+        .await
+    }
+}
 
 pub(crate) const CONN_POOL_MAX_IDLE: usize = 32;
 pub(crate) const CONN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
@@ -264,6 +290,45 @@ pub(crate) fn pooled_attempt_timeout(total_timeout: Duration) -> Duration {
     (total_timeout / 2)
         .max(MIN_POOLED_ATTEMPT_TIMEOUT)
         .min(total_timeout)
+}
+
+pub(crate) async fn tcp_roundtrip<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    query_wire: &[u8],
+) -> Result<Vec<u8>> {
+    send_tcp_framed(stream, query_wire).await?;
+    read_tcp_framed(stream).await
+}
+
+pub(crate) async fn send_tcp_framed<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<()> {
+    let len = u16::try_from(payload.len())
+        .map_err(|_| CoreError::Protocol("DNS message exceeds 65535 bytes".to_string()))?;
+    let total = 2 + payload.len();
+    if total <= 514 {
+        let mut stack_buf = [0_u8; 514];
+        stack_buf[..2].copy_from_slice(&len.to_be_bytes());
+        stack_buf[2..total].copy_from_slice(payload);
+        writer.write_all(&stack_buf[..total]).await?;
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(payload);
+        writer.write_all(&buf).await?;
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+pub(crate) async fn read_tcp_framed<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut len_buf = [0_u8; 2];
+    reader.read_exact(&mut len_buf).await?;
+    let len = usize::from(u16::from_be_bytes(len_buf));
+    let mut buf = vec![0_u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
 }
 
 #[cfg(test)]
