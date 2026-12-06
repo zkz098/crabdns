@@ -1,4 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -303,13 +304,13 @@ pub(crate) async fn exchange_tcp_via_proxy_pooled(
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
     for _ in 0..MAX_POOLED_RETRIES {
-        let Some(mut stream) = pool.pop_fresh() else {
+        let Some((mut stream, created_at)) = pool.pop_fresh() else {
             break;
         };
         if let Ok(resp) = tcp_roundtrip(&mut stream, query_wire).await
             && tx_id_matches(query_wire, &resp)
         {
-            pool.put(stream);
+            pool.put_with_created(stream, created_at);
             return Ok(resp);
         }
     }
@@ -364,6 +365,7 @@ pub(crate) async fn exchange_endpoint_via_proxy(
     endpoint: &UpstreamEndpoint,
     resolved_dot_ip: Option<String>,
     query_wire: &[u8],
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
     match endpoint {
         UpstreamEndpoint::Tcp(addr) => {
@@ -378,7 +380,7 @@ pub(crate) async fn exchange_endpoint_via_proxy(
             .await
         }
         UpstreamEndpoint::Dot { addr, server_name } => {
-            if let Some(resp) = try_exchange_dot_pooled(dot_pool, query_wire).await {
+            if let Some(resp) = try_exchange_dot_pooled(dot_pool, query_wire, timeout).await {
                 return Ok(resp);
             }
             let (host, port) = split_host_port(addr, 853);

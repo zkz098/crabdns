@@ -18,9 +18,9 @@ use crate::upstream_proxy::{ParsedProxy, exchange_endpoint_via_proxy};
 pub use crate::upstream_transport::UpstreamEndpoint;
 pub use crate::upstream_transport::UpstreamStatus;
 use crate::upstream_transport::{
-    ConnPool, H3Session, MuxConnPool, UdpSocketPool, build_doq_client_config,
-    build_h3_client_config, exchange_doh, exchange_doq_addrs, exchange_dot_addrs,
-    exchange_h3_addrs, exchange_tcp_pooled, exchange_udp, is_udp_truncated,
+    ConnPool, H3Session, MuxConnPool, UdpSocketPool, build_doh_http_client,
+    build_doq_client_config, build_h3_client_config, exchange_doh, exchange_doq_addrs,
+    exchange_dot_addrs, exchange_h3_addrs, exchange_tcp_pooled, exchange_udp, is_udp_truncated,
     try_exchange_doq_pooled, try_exchange_dot_pooled, try_exchange_h3_pooled,
 };
 pub(crate) use crate::upstream_transport::{
@@ -129,13 +129,12 @@ impl UpstreamPool {
         let timeout = Duration::from_millis(timeout_ms);
         let bootstrap = BootstrapResolver::new(bootstrap_dns, timeout)?;
 
-        let mut client_builder = reqwest::Client::builder().timeout(timeout);
-        if !bootstrap.is_empty() {
-            client_builder = client_builder.dns_resolver(Arc::new(bootstrap.clone()));
-        }
-        let http_client = client_builder
-            .build()
-            .map_err(|e| CoreError::Upstream(e.to_string()))?;
+        let dns_resolver: Option<Arc<dyn reqwest::dns::Resolve>> = if bootstrap.is_empty() {
+            None
+        } else {
+            Some(Arc::new(bootstrap.clone()))
+        };
+        let http_client = build_doh_http_client(timeout, dns_resolver)?;
 
         let tls_config = ClientConfig::builder()
             .with_root_certificates(crate::upstream_transport::shared_root_certs())
@@ -405,7 +404,8 @@ impl UpstreamPool {
                 exchange_tcp_pooled(*addr, &self.tcp_pools[idx], query_wire).await
             }
             UpstreamEndpoint::Dot { addr, server_name } => {
-                if let Some(resp) = try_exchange_dot_pooled(&self.dot_pools[idx], query_wire).await
+                if let Some(resp) =
+                    try_exchange_dot_pooled(&self.dot_pools[idx], query_wire, self.timeout).await
                 {
                     return Ok(resp);
                 }
@@ -498,6 +498,7 @@ impl UpstreamPool {
             endpoint,
             resolved_dot_ip,
             query_wire,
+            self.timeout,
         )
         .await
     }

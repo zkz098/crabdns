@@ -8,7 +8,70 @@ pub(crate) const CONN_POOL_MAX_IDLE: usize = 32;
 pub(crate) const CONN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 pub(crate) const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) const QUIC_MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
+pub(crate) const TCP_MAX_CONN_LIFETIME: Duration = Duration::from_secs(300);
 const MIN_POOLED_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Debug)]
+struct PooledConn<S> {
+    stream: S,
+    created_at: Instant,
+    last_used: Instant,
+}
+
+#[derive(Debug)]
+pub(crate) struct ConnPool<S> {
+    conns: std::sync::Mutex<Vec<PooledConn<S>>>,
+}
+
+impl<S> Default for ConnPool<S> {
+    fn default() -> Self {
+        Self {
+            conns: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<S> ConnPool<S> {
+    fn is_fresh(item: &PooledConn<S>) -> bool {
+        item.last_used.elapsed() < CONN_POOL_IDLE_TTL
+            && item.created_at.elapsed() < TCP_MAX_CONN_LIFETIME
+    }
+
+    pub(crate) fn pop_fresh(&self) -> Option<(S, Instant)> {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while let Some(item) = guard.pop() {
+            if Self::is_fresh(&item) {
+                return Some((item.stream, item.created_at));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn put(&self, stream: S) {
+        self.put_with_created(stream, Instant::now());
+    }
+
+    pub(crate) fn put_with_created(&self, stream: S, created_at: Instant) {
+        if created_at.elapsed() >= TCP_MAX_CONN_LIFETIME {
+            return;
+        }
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(Self::is_fresh);
+        if guard.len() < CONN_POOL_MAX_IDLE {
+            guard.push(PooledConn {
+                stream,
+                created_at,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
 
 pub(crate) trait MuxConn: Clone {
     fn is_alive(&self) -> bool;

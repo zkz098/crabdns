@@ -15,10 +15,10 @@ use tokio_rustls::rustls::ClientConfig;
 use crate::error::{CoreError, Result};
 use crate::singleflight::{FlightRole, Singleflight, wait_follower};
 use crate::upstream_transport::{
-    ConnPool, H3Session, MuxConnPool, build_doq_client_config, build_h3_client_config,
-    exchange_doh, exchange_doq_addrs, exchange_dot_addrs, exchange_h3_addrs, exchange_tcp,
-    parse_h3_url, parse_socket_addr, shared_root_certs, split_host_port, try_exchange_doq_pooled,
-    try_exchange_dot_pooled, try_exchange_h3_pooled,
+    ConnPool, H3Session, MuxConnPool, build_doh_http_client, build_doq_client_config,
+    build_h3_client_config, exchange_doh, exchange_doq_addrs, exchange_dot_addrs,
+    exchange_h3_addrs, exchange_tcp, parse_h3_url, parse_socket_addr, shared_root_certs,
+    split_host_port, try_exchange_doq_pooled, try_exchange_dot_pooled, try_exchange_h3_pooled,
 };
 
 const BOOTSTRAP_CACHE_CAPACITY: u64 = 256;
@@ -177,12 +177,7 @@ impl BootstrapResolver {
             .iter()
             .any(|ep| matches!(ep, BootstrapEndpoint::Doh { .. }))
         {
-            Some(
-                reqwest::Client::builder()
-                    .timeout(timeout)
-                    .build()
-                    .map_err(|e| CoreError::Upstream(e.to_string()))?,
-            )
+            Some(build_doh_http_client(timeout, None)?)
         } else {
             None
         };
@@ -375,7 +370,7 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) = try_exchange_dot_pooled(pool, wire).await {
+                if let Some(resp) = try_exchange_dot_pooled(pool, wire, self.inner.timeout).await {
                     return Ok(resp);
                 }
                 let connector = self.inner.tls_connector.as_ref().ok_or_else(|| {

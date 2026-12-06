@@ -50,13 +50,12 @@ impl ProbeContext {
         let timeout = Duration::from_millis(timeout_ms.clamp(200, 15_000));
         let bootstrap = BootstrapResolver::new(bootstrap_dns, timeout)?;
 
-        let mut client_builder = reqwest::Client::builder().timeout(timeout);
-        if !bootstrap.is_empty() {
-            client_builder = client_builder.dns_resolver(Arc::new(bootstrap.clone()));
-        }
-        let http_client = client_builder
-            .build()
-            .map_err(|e| CoreError::Upstream(e.to_string()))?;
+        let dns_resolver: Option<Arc<dyn reqwest::dns::Resolve>> = if bootstrap.is_empty() {
+            None
+        } else {
+            Some(Arc::new(bootstrap.clone()))
+        };
+        let http_client = crate::upstream_transport::build_doh_http_client(timeout, dns_resolver)?;
 
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
