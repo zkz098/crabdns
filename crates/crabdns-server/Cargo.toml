@@ -50,6 +50,7 @@ socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tracing = { workspace = true }
+tracing-appender.workspace = true
 tracing-subscriber.workspace = true
 x509-parser.workspace = true
 
