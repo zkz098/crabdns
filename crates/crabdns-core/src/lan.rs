@@ -249,26 +249,100 @@ fn collect_ddr_ip_hints(listen_addrs: &[SocketAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv6
         match addr.ip() {
             IpAddr::V4(ip) if ip.is_unspecified() => has_wildcard_v4 = true,
             IpAddr::V4(ip) if !ip.is_loopback() && !v4.contains(&ip) => v4.push(ip),
-            IpAddr::V6(ip) if ip.is_unspecified() => has_wildcard_v6 = true,
+            // Dual-stack [::] listeners also accept IPv4 traffic on Linux/Unix.
+            IpAddr::V6(ip) if ip.is_unspecified() => {
+                has_wildcard_v4 = true;
+                has_wildcard_v6 = true;
+            }
             IpAddr::V6(ip) if !ip.is_loopback() && !v6.contains(&ip) => v6.push(ip),
             _ => {}
         }
     }
 
+    if v4.is_empty() && has_wildcard_v4 {
+        fill_wildcard_v4_hints(&mut v4);
+    }
+    if v6.is_empty() && has_wildcard_v6 {
+        fill_wildcard_v6_hints(&mut v6);
+    }
+
+    (v4, v6)
+}
+
+fn fill_wildcard_v4_hints(v4: &mut Vec<Ipv4Addr>) {
+    if let Ok(content) = std::fs::read_to_string("/proc/net/fib_trie") {
+        for ip in parse_proc_fib_trie_local_v4(&content) {
+            if !v4.contains(&ip) {
+                v4.push(ip);
+            }
+        }
+    }
     if v4.is_empty()
-        && has_wildcard_v4
         && let Some(ip) = probe_primary_local_v4()
     {
         v4.push(ip);
     }
+}
+
+fn fill_wildcard_v6_hints(v6: &mut Vec<Ipv6Addr>) {
+    if let Ok(content) = std::fs::read_to_string("/proc/net/if_inet6") {
+        for ip in parse_proc_if_inet6_local_v6(&content) {
+            if !v6.contains(&ip) {
+                v6.push(ip);
+            }
+        }
+    }
     if v6.is_empty()
-        && has_wildcard_v6
         && let Some(ip) = probe_primary_local_v6()
     {
         v6.push(ip);
     }
+}
 
-    (v4, v6)
+fn parse_proc_fib_trie_local_v4(content: &str) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let mut prev_ip: Option<Ipv4Addr> = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("/32 host LOCAL")
+            && let Some(ip) = prev_ip.take()
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !out.contains(&ip)
+        {
+            out.push(ip);
+        } else {
+            prev_ip = trimmed
+                .strip_prefix("|-- ")
+                .and_then(|s| s.trim().parse::<Ipv4Addr>().ok());
+        }
+    }
+    out
+}
+
+fn parse_proc_if_inet6_local_v6(content: &str) -> Vec<Ipv6Addr> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some(hex) = line.split_whitespace().next() else {
+            continue;
+        };
+        if hex.len() != 32 {
+            continue;
+        }
+        let Ok(raw) = u128::from_str_radix(hex, 16) else {
+            continue;
+        };
+        let ip = Ipv6Addr::from(raw);
+        if !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_unicast_link_local()
+            && !out.contains(&ip)
+        {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 fn probe_primary_local_v4() -> Option<Ipv4Addr> {
@@ -522,6 +596,32 @@ fd00::50 nas.local
         );
         assert_eq!(cfg.ipv4_hints, vec![Ipv4Addr::new(192, 168, 50, 2)]);
         assert_eq!(cfg.ipv6_hints, vec!["fd00::2".parse::<Ipv6Addr>().unwrap()]);
+    }
+
+    #[test]
+    fn test_parse_proc_ddr_ip_hints() {
+        let fib = r"
+     |-- 192.168.100.1
+        /32 host LOCAL
+     |-- 127.0.0.1
+        /32 host LOCAL
+     |-- 169.254.1.1
+        /32 host LOCAL
+";
+        assert_eq!(
+            parse_proc_fib_trie_local_v4(fib),
+            vec![Ipv4Addr::new(192, 168, 100, 1)]
+        );
+
+        let if_inet6 = r"
+fd445406622300000000000000000001 02 40 00 80 br-lan
+fe800000000000000000000000000001 02 40 20 80 br-lan
+00000000000000000000000000000001 01 80 10 80 lo
+";
+        assert_eq!(
+            parse_proc_if_inet6_local_v6(if_inet6),
+            vec!["fd44:5406:6223::1".parse::<Ipv6Addr>().unwrap()]
+        );
     }
 
     #[test]
