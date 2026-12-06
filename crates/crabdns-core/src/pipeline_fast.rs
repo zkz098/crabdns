@@ -259,12 +259,18 @@ impl DnsPipeline {
         out: &mut Vec<u8>,
     ) -> bool {
         let decision = self.acl.load().check(meta.client_addr.ip());
-        let reason = match decision {
+        let (reason, ede_text) = match decision {
             AclDecision::Allow => return false,
-            AclDecision::DeniedAcl => "acl",
-            AclDecision::RateLimited => "rate_limit",
+            AclDecision::DeniedAcl => ("acl", b"Blocked by ACL".as_slice()),
+            AclDecision::RateLimited => ("rate_limit", b"Client rate limited".as_slice()),
         };
-        write_refused_wire_response(raw_query, q, out);
+        write_refused_wire_response(
+            raw_query,
+            q,
+            self.ede_enabled.load(Ordering::Relaxed),
+            ede_text,
+            out,
+        );
         let elapsed_us = self.record_fast_latency(meta.start);
         if self.log_tx.is_some() {
             self.emit_fast_log(

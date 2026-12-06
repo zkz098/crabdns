@@ -1,5 +1,5 @@
 use crate::config::BlockMode;
-use crate::edns::EDE_BLOCKED;
+use crate::edns::{EDE_BLOCKED, EDE_PROHIBITED};
 
 const OPT_RECORD_TYPE: u16 = 41;
 const EDE_OPTION_CODE: u16 = 15;
@@ -167,9 +167,19 @@ fn write_header(
 }
 
 /// Writes a `REFUSED` DNS response directly into `out`.
-pub(crate) fn write_refused_wire_response(raw_query: &[u8], q: &FastQuery, out: &mut Vec<u8>) {
-    write_header(out, q.tx_id, q.rd, 5, 0, 0);
+pub(crate) fn write_refused_wire_response(
+    raw_query: &[u8],
+    q: &FastQuery,
+    attach_ede: bool,
+    ede_text: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let has_ede = attach_ede && q.has_edns;
+    write_header(out, q.tx_id, q.rd, 5, 0, u16::from(has_ede));
     out.extend_from_slice(&raw_query[12..q.question_end]);
+    if has_ede {
+        append_ede_opt(out, EDE_PROHIBITED, ede_text);
+    }
 }
 
 /// Writes a blocked DNS response directly into `out` and returns the rcode string.
