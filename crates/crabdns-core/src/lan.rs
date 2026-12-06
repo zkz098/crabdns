@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
 
 use foldhash::fast::RandomState;
 use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::rdata::svcb::{Alpn, SVCB, SvcParamKey, SvcParamValue, Unknown};
+use hickory_proto::rr::rdata::svcb::{Alpn, IpHint, SVCB, SvcParamKey, SvcParamValue, Unknown};
 use hickory_proto::rr::rdata::{A, AAAA, PTR};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 
@@ -207,6 +207,101 @@ pub struct DdrConfig {
     pub doq_port: Option<u16>,
     pub doh_enabled: bool,
     pub doh_port: Option<u16>,
+    pub ipv4_hints: Vec<Ipv4Addr>,
+    pub ipv6_hints: Vec<Ipv6Addr>,
+}
+
+impl DdrConfig {
+    /// Builds a [`DdrConfig`] from runtime listener ports and bootstrap addresses,
+    /// collecting `ipv4hint` / `ipv6hint` addresses from bound listeners or the host's
+    /// primary network interfaces when listeners bind to wildcard addresses.
+    #[allow(clippy::similar_names)]
+    pub fn from_listeners(
+        enabled: bool,
+        hostname: Option<String>,
+        doh_enabled: bool,
+        dot_port: Option<u16>,
+        doq_port: Option<u16>,
+        doh_port: Option<u16>,
+        listen_addrs: &[SocketAddr],
+    ) -> Self {
+        let (ipv4_hints, ipv6_hints) = collect_ddr_ip_hints(listen_addrs);
+        Self {
+            enabled,
+            hostname,
+            dot_port,
+            doq_port,
+            doh_enabled,
+            doh_port,
+            ipv4_hints,
+            ipv6_hints,
+        }
+    }
+}
+
+fn collect_ddr_ip_hints(listen_addrs: &[SocketAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    let mut has_wildcard_v4 = false;
+    let mut has_wildcard_v6 = false;
+
+    for addr in listen_addrs {
+        match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => has_wildcard_v4 = true,
+            IpAddr::V4(ip) if !ip.is_loopback() && !v4.contains(&ip) => v4.push(ip),
+            IpAddr::V6(ip) if ip.is_unspecified() => has_wildcard_v6 = true,
+            IpAddr::V6(ip) if !ip.is_loopback() && !v6.contains(&ip) => v6.push(ip),
+            _ => {}
+        }
+    }
+
+    if v4.is_empty()
+        && has_wildcard_v4
+        && let Some(ip) = probe_primary_local_v4()
+    {
+        v4.push(ip);
+    }
+    if v6.is_empty()
+        && has_wildcard_v6
+        && let Some(ip) = probe_primary_local_v6()
+    {
+        v6.push(ip);
+    }
+
+    (v4, v6)
+}
+
+fn probe_primary_local_v4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+fn probe_primary_local_v6() -> Option<Ipv6Addr> {
+    let sock = UdpSocket::bind("[::]:0").ok()?;
+    sock.connect("[2606:4700:4700::1111]:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+fn push_ddr_ip_hints(params: &mut Vec<(SvcParamKey, SvcParamValue)>, cfg: &DdrConfig) {
+    if !cfg.ipv4_hints.is_empty() {
+        params.push((
+            SvcParamKey::Ipv4Hint,
+            SvcParamValue::Ipv4Hint(IpHint(cfg.ipv4_hints.iter().copied().map(A).collect())),
+        ));
+    }
+    if !cfg.ipv6_hints.is_empty() {
+        params.push((
+            SvcParamKey::Ipv6Hint,
+            SvcParamValue::Ipv6Hint(IpHint(cfg.ipv6_hints.iter().copied().map(AAAA).collect())),
+        ));
+    }
 }
 
 /// Returns `true` if the query is an RFC 9462 DDR lookup (`_dns.resolver.arpa` SVCB/HTTPS).
@@ -245,6 +340,7 @@ pub fn build_ddr_response(request: &Message, cfg: &DdrConfig) -> Result<Vec<u8>>
         if dot_port != 853 {
             params.push((SvcParamKey::Port, SvcParamValue::Port(dot_port)));
         }
+        push_ddr_ip_hints(&mut params, cfg);
         let svcb = SVCB::new(1, target.clone(), params);
         resp.add_answer(Record::from_rdata(owner.clone(), 300, RData::SVCB(svcb)));
     }
@@ -257,19 +353,24 @@ pub fn build_ddr_response(request: &Message, cfg: &DdrConfig) -> Result<Vec<u8>>
         if doq_port != 853 {
             params.push((SvcParamKey::Port, SvcParamValue::Port(doq_port)));
         }
+        push_ddr_ip_hints(&mut params, cfg);
         let svcb = SVCB::new(2, target.clone(), params);
         resp.add_answer(Record::from_rdata(owner.clone(), 300, RData::SVCB(svcb)));
     }
 
-    if cfg.doh_enabled {
-        // RFC 9460 requires SvcParams in strictly ascending key order: alpn(1), port(3), dohpath(7).
+    if cfg.doh_enabled
+        && let Some(doh_port) = cfg.doh_port
+    {
+        // RFC 9460 requires SvcParams in strictly ascending key order:
+        // alpn(1), port(3), ipv4hint(4), ipv6hint(6), dohpath(7).
         let mut params = vec![(
             SvcParamKey::Alpn,
             SvcParamValue::Alpn(Alpn(vec!["h2".to_string()])),
         )];
-        if let Some(port) = cfg.doh_port.filter(|&p| p != 443) {
-            params.push((SvcParamKey::Port, SvcParamValue::Port(port)));
+        if doh_port != 443 {
+            params.push((SvcParamKey::Port, SvcParamValue::Port(doh_port)));
         }
+        push_ddr_ip_hints(&mut params, cfg);
         params.push((
             SvcParamKey::Unknown(7),
             SvcParamValue::Unknown(Unknown(b"/dns-query{?dns}".to_vec())),
@@ -341,11 +442,21 @@ fd00::50 nas.local
             doq_port: None,
             doh_enabled: true,
             doh_port: Some(443),
+            ipv4_hints: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            ipv6_hints: vec!["fd00::10".parse().unwrap()],
         };
         let wire = build_ddr_response(&req, &cfg).unwrap();
         let resp = Message::from_vec(&wire).unwrap();
         assert_eq!(resp.answers.len(), 2);
-        assert_eq!(resp.answers[0].record_type(), RecordType::SVCB);
+        for ans in &resp.answers {
+            assert_eq!(ans.record_type(), RecordType::SVCB);
+            let RData::SVCB(svcb) = &ans.data else {
+                panic!("expected SVCB");
+            };
+            let keys: Vec<SvcParamKey> = svcb.svc_params.iter().map(|(k, _)| *k).collect();
+            assert!(keys.contains(&SvcParamKey::Ipv4Hint));
+            assert!(keys.contains(&SvcParamKey::Ipv6Hint));
+        }
     }
 
     #[test]
@@ -362,6 +473,8 @@ fd00::50 nas.local
             doq_port: Some(8853),
             doh_enabled: true,
             doh_port: Some(8443),
+            ipv4_hints: vec![Ipv4Addr::new(10, 0, 0, 2)],
+            ipv6_hints: Vec::new(),
         };
         let wire = build_ddr_response(&req, &cfg).unwrap();
         let resp = Message::from_vec(&wire).unwrap();
@@ -369,6 +482,46 @@ fd00::50 nas.local
         for ans in &resp.answers {
             assert_eq!(ans.record_type(), RecordType::SVCB);
         }
+    }
+
+    #[test]
+    fn test_ddr_skips_doh_without_tls_port() {
+        let mut req = Message::new(9, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_ascii("_dns.resolver.arpa.").unwrap(),
+            RecordType::SVCB,
+        ));
+        let cfg = DdrConfig {
+            enabled: true,
+            hostname: Some("dns.home.arpa".to_string()),
+            dot_port: Some(853),
+            doq_port: None,
+            doh_enabled: true,
+            doh_port: None,
+            ipv4_hints: vec![Ipv4Addr::new(192, 168, 1, 10)],
+            ipv6_hints: Vec::new(),
+        };
+        let wire = build_ddr_response(&req, &cfg).unwrap();
+        let resp = Message::from_vec(&wire).unwrap();
+        assert_eq!(resp.answers.len(), 1);
+    }
+
+    #[test]
+    fn test_ddr_from_listeners_collects_specific_ips() {
+        let cfg = DdrConfig::from_listeners(
+            true,
+            Some("dns.home.arpa".to_string()),
+            true,
+            Some(853),
+            None,
+            Some(443),
+            &[
+                "192.168.50.2:443".parse().unwrap(),
+                "[fd00::2]:53".parse().unwrap(),
+            ],
+        );
+        assert_eq!(cfg.ipv4_hints, vec![Ipv4Addr::new(192, 168, 50, 2)]);
+        assert_eq!(cfg.ipv6_hints, vec!["fd00::2".parse::<Ipv6Addr>().unwrap()]);
     }
 
     #[test]

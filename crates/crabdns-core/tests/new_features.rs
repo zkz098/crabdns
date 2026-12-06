@@ -195,6 +195,7 @@ async fn test_any_suppression_ddr_and_hosts() {
         doq_port: None,
         doh_enabled: true,
         doh_port: Some(443),
+        ..Default::default()
     });
     let ddr_q = build_query(11, "_dns.resolver.arpa.", RecordType::SVCB);
     let ddr_resp =

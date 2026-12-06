@@ -438,14 +438,17 @@ async fn start_web_and_tls(
     let bound_web_tls = web_tls_listener.as_ref().and_then(|l| l.local_addr().ok());
     tls_manager.update_bound_addrs(bound_web_tls, dot_addr, quic_addr, doh3_addr);
 
-    pipeline.reload_ddr(DdrConfig {
-        enabled: current_cfg.ddr_enabled,
-        hostname: current_cfg.ddr_hostname.clone(),
-        dot_port: dot_addr.map(|a| a.port()),
-        doq_port: quic_addr.map(|a| a.port()),
-        doh_enabled: current_cfg.doh_enabled,
-        doh_port: bound_web_tls.map(|a| a.port()).or(Some(web_addr.port())),
-    });
+    let mut ddr_listen_addrs = vec![current_cfg.bootstrap.listen_dns];
+    ddr_listen_addrs.extend([bound_web_tls, dot_addr, quic_addr].into_iter().flatten());
+    pipeline.reload_ddr(DdrConfig::from_listeners(
+        current_cfg.ddr_enabled,
+        current_cfg.ddr_hostname.clone(),
+        current_cfg.doh_enabled,
+        dot_addr.map(|a| a.port()),
+        quic_addr.map(|a| a.port()),
+        bound_web_tls.map(|a| a.port()),
+        &ddr_listen_addrs,
+    ));
 
     let tls_reloader: Option<Arc<dyn TlsReloader>> = Some(Arc::clone(tls_manager) as _);
     let updater = Arc::new(UpdateManager::new());

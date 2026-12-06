@@ -286,18 +286,23 @@ pub(crate) fn apply_compiled_to_pipeline(
         slip: next.rrl_slip,
         window_secs: next.rrl_window_secs,
     });
-    pipe.reload_ddr(DdrConfig {
-        enabled: next.ddr_enabled,
-        hostname: next.ddr_hostname.clone(),
-        dot_port: current.bootstrap.listen_dot.map(|a| a.port()),
-        doq_port: current.bootstrap.listen_doq.map(|a| a.port()),
-        doh_enabled: next.doh_enabled,
-        doh_port: current
-            .bootstrap
-            .listen_web_tls
-            .map(|a| a.port())
-            .or(Some(current.bootstrap.listen_web.port())),
-    });
+    let ddr_listen_addrs: Vec<std::net::SocketAddr> = current
+        .bootstrap
+        .listen_web_tls
+        .into_iter()
+        .chain(current.bootstrap.listen_dot)
+        .chain(current.bootstrap.listen_doq)
+        .chain(std::iter::once(current.bootstrap.listen_dns))
+        .collect();
+    pipe.reload_ddr(DdrConfig::from_listeners(
+        next.ddr_enabled,
+        next.ddr_hostname.clone(),
+        next.doh_enabled,
+        current.bootstrap.listen_dot.map(|a| a.port()),
+        current.bootstrap.listen_doq.map(|a| a.port()),
+        current.bootstrap.listen_web_tls.map(|a| a.port()),
+        &ddr_listen_addrs,
+    ));
     pipe.reload_cache_with_options(
         next.cache_size,
         next.optimistic_cache,
