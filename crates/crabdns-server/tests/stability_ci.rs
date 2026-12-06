@@ -119,7 +119,7 @@ async fn wait_for_real_hits(hits: &AtomicUsize, target: usize) {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_virtual_time_long_horizon_background_tasks() {
     let upstream_addr = spawn_mock_udp_upstream().await;
     let (sub_addr, sub_hits, _notify) = spawn_mock_subscription_server().await;
@@ -162,6 +162,11 @@ async fn test_virtual_time_long_horizon_background_tasks() {
         "unexpected initial sub hits; create_subscription body={create_body}"
     );
 
+    // Pause virtual time only after real-I/O setup (server spawn + initial HTTP subscription
+    // creation) so Tokio's auto-advance cannot prematurely fire the 45s API request timeout
+    // while blocking DB/filter-rebuild work is in flight.
+    tokio::time::pause();
+
     let dns_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
     dns_sock.connect(server.dns_addr).await.expect("connect");
 
@@ -175,10 +180,31 @@ async fn test_virtual_time_long_horizon_background_tasks() {
         let _ = dns_sock.send(&pkt).await;
         let _ = dns_sock.recv(&mut dns_buf).await;
 
-        tokio::time::advance(Duration::from_hours(24)).await;
-        wait_for_real_hits(&sub_hits, usize::from(day) + 1).await;
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_millis(5));
+        let target_hits = usize::from(day) + 1;
+        // Advance slightly past 24h so any virtual-time auto-advance drift during real I/O
+        // never causes `MissedTickBehavior::Delay` to land just short of the next 24h tick.
+        tokio::time::advance(Duration::from_hours(24) + Duration::from_secs(60)).await;
+        wait_for_real_hits(&sub_hits, target_hits).await;
+        if target_hits.is_multiple_of(7) {
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            let expected_domain = if target_hits.is_multiple_of(2) {
+                "sub-even1.test"
+            } else {
+                "sub-odd.test"
+            };
+            for _ in 0..500 {
+                if server.pipeline.filter().evaluate(expected_domain).action == FilterAction::Block
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         tokio::task::yield_now().await;
     }
 
