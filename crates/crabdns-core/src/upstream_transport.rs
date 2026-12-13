@@ -1,11 +1,11 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use quinn::crypto::rustls::QuicClientConfig;
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -18,8 +18,8 @@ use crate::upstream_mux_pool::{
     pooled_attempt_timeout,
 };
 pub(crate) use crate::upstream_mux_pool::{
-    ConnPool, H3Session, MuxConnPool, SharedQuicEndpoints, read_tcp_framed, send_tcp_framed,
-    tcp_roundtrip,
+    ConnPool, H3Session, MuxConnPool, SharedQuicEndpoints, UdpSocketPool, exchange_udp,
+    is_udp_truncated, read_tcp_framed, send_tcp_framed, tcp_roundtrip, tx_id_matches,
 };
 
 #[derive(Debug, Clone)]
@@ -150,88 +150,12 @@ pub(crate) fn parse_h3_url(rest: &str) -> Result<(String, String, u16)> {
     Ok((uri, host, port))
 }
 
-const UDP_SOCKET_POOL_MAX_IDLE: usize = 128;
 const MAX_POOLED_RETRIES: usize = 2;
 const MAX_DOH_RESPONSE_BYTES: usize = 65_535;
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(15);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Default)]
-pub(crate) struct UdpSocketPool {
-    sockets: std::sync::Mutex<Vec<UdpSocket>>,
-}
-
-impl UdpSocketPool {
-    fn pop(&self) -> Option<UdpSocket> {
-        self.sockets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-    }
-
-    fn put(&self, sock: UdpSocket) {
-        let mut guard = self
-            .sockets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.len() < UDP_SOCKET_POOL_MAX_IDLE {
-            guard.push(sock);
-        }
-    }
-}
-
-pub(crate) fn tx_id_matches(query: &[u8], resp: &[u8]) -> bool {
-    query.len() >= 2 && resp.len() >= 2 && query[0..2] == resp[0..2]
-}
-
-pub(crate) fn is_udp_truncated(resp: &[u8]) -> bool {
-    resp.len() >= 12 && (resp[2] & 0x02) != 0
-}
-
-async fn bind_connected_udp(addr: SocketAddr) -> Result<UdpSocket> {
-    let bind_addr = if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(bind_addr).await?;
-    sock.connect(addr).await?;
-    Ok(sock)
-}
-
-async fn udp_roundtrip(socket: &UdpSocket, query_wire: &[u8]) -> Result<Vec<u8>> {
-    socket.send(query_wire).await?;
-    let mut buf = vec![0_u8; 4096];
-    let n = socket.recv(&mut buf).await?;
-    buf.truncate(n);
-    Ok(buf)
-}
-
-pub(crate) async fn exchange_udp(
-    addr: SocketAddr,
-    pool: &UdpSocketPool,
-    query_wire: &[u8],
-) -> Result<Vec<u8>> {
-    if let Some(sock) = pool.pop()
-        && let Ok(resp) = udp_roundtrip(&sock, query_wire).await
-        && tx_id_matches(query_wire, &resp)
-    {
-        pool.put(sock);
-        return Ok(resp);
-    }
-
-    let fresh = bind_connected_udp(addr).await?;
-    let resp = udp_roundtrip(&fresh, query_wire).await?;
-    if !tx_id_matches(query_wire, &resp) {
-        return Err(CoreError::Upstream(
-            "UDP DNS response transaction ID mismatch".to_string(),
-        ));
-    }
-    pool.put(fresh);
-    Ok(resp)
-}
 
 fn configure_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -251,45 +175,60 @@ pub(crate) async fn exchange_tcp_pooled(
     addr: SocketAddr,
     pool: &ConnPool<TcpStream>,
     query_wire: &[u8],
-) -> Result<Vec<u8>> {
+    timeout: Duration,
+) -> Result<(Vec<u8>, Duration)> {
+    let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
         let Some((mut stream, created_at)) = pool.pop_fresh() else {
             break;
         };
-        if let Ok(resp) = tcp_roundtrip(&mut stream, query_wire).await
-            && tx_id_matches(query_wire, &resp)
-        {
-            pool.put_with_created(stream, created_at);
-            return Ok(resp);
+        let attempt_start = Instant::now();
+        match tokio::time::timeout(attempt_timeout, tcp_roundtrip(&mut stream, query_wire)).await {
+            Ok(Ok(resp)) if tx_id_matches(query_wire, &resp) => {
+                let elapsed = attempt_start.elapsed();
+                pool.put_with_created(stream, created_at);
+                return Ok((resp, elapsed));
+            }
+            Ok(Ok(_) | Err(_)) => {
+                // Drop stale/mismatched stream and try another pooled connection if available.
+            }
+            Err(_) => {
+                // Drop stalled half-open stream and rebuild immediately.
+                break;
+            }
         }
     }
 
+    let attempt_start = Instant::now();
     let mut stream = TcpStream::connect(addr).await?;
     configure_tcp_stream(&stream);
     let resp = tcp_roundtrip(&mut stream, query_wire).await?;
+    let elapsed = attempt_start.elapsed();
     if !tx_id_matches(query_wire, &resp) {
         return Err(CoreError::Upstream(
             "TCP DNS response transaction ID mismatch".to_string(),
         ));
     }
     pool.put(stream);
-    Ok(resp)
+    Ok((resp, elapsed))
 }
 
 pub(crate) async fn try_exchange_dot_pooled(
     pool: &ConnPool<TlsStream<TcpStream>>,
     query_wire: &[u8],
     timeout: Duration,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Duration)> {
     let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
         let (mut tls_stream, created_at) = pool.pop_fresh()?;
+        let attempt_start = Instant::now();
         match tokio::time::timeout(attempt_timeout, tcp_roundtrip(&mut tls_stream, query_wire))
             .await
         {
             Ok(Ok(resp)) if tx_id_matches(query_wire, &resp) => {
+                let elapsed = attempt_start.elapsed();
                 pool.put_with_created(tls_stream, created_at);
-                return Some(resp);
+                return Some((resp, elapsed));
             }
             Ok(Ok(_) | Err(_)) => {
                 // Drop stale/mismatched stream and try another pooled connection if available.
@@ -368,9 +307,19 @@ pub(crate) async fn exchange_doh(
     url: &str,
     query_wire: &[u8],
 ) -> Result<Vec<u8>> {
+    Ok(exchange_doh_timed(client, url, query_wire).await?.0)
+}
+
+pub(crate) async fn exchange_doh_timed(
+    client: &reqwest::Client,
+    url: &str,
+    query_wire: &[u8],
+) -> Result<(Vec<u8>, Duration)> {
+    let mut attempt_start = Instant::now();
     let mut resp = match send_doh_post(client, url, query_wire).await {
         Ok(resp) => resp,
         Err(err) if !err.is_timeout() && !err.is_builder() => {
+            attempt_start = Instant::now();
             send_doh_post(client, url, query_wire).await.map_err(|e| {
                 CoreError::Upstream(format!(
                     "DoH request failed: {}",
@@ -418,7 +367,7 @@ pub(crate) async fn exchange_doh(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    Ok((out, attempt_start.elapsed()))
 }
 
 pub(crate) fn build_doq_client_config() -> Result<quinn::ClientConfig> {
@@ -498,15 +447,17 @@ pub(crate) async fn try_exchange_doq_pooled(
     pool: &MuxConnPool<quinn::Connection>,
     query_wire: &[u8],
     timeout: Duration,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Duration)> {
     let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
         let (id, conn) = pool.checkout()?;
         let mut guard = MuxCheckoutGuard::new(pool, id);
+        let attempt_start = Instant::now();
         match tokio::time::timeout(attempt_timeout, doq_roundtrip(&conn, query_wire)).await {
             Ok(Ok(resp)) => {
+                let elapsed = attempt_start.elapsed();
                 guard.mark_ok();
-                return Some(resp);
+                return Some((resp, elapsed));
             }
             Ok(Err(_)) => {
                 // `guard` drops and evicts the failed connection; try another if available.
@@ -658,11 +609,12 @@ pub(crate) async fn try_exchange_h3_pooled(
     uri: &str,
     query_wire: &[u8],
     timeout: Duration,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Duration)> {
     let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
         let (id, mut session) = pool.checkout()?;
         let mut guard = MuxCheckoutGuard::new(pool, id);
+        let attempt_start = Instant::now();
         match tokio::time::timeout(
             attempt_timeout,
             h3_roundtrip(&mut session.send_request, uri, query_wire),
@@ -670,8 +622,9 @@ pub(crate) async fn try_exchange_h3_pooled(
         .await
         {
             Ok(Ok(resp)) => {
+                let elapsed = attempt_start.elapsed();
                 guard.mark_ok();
-                return Some(resp);
+                return Some((resp, elapsed));
             }
             Ok(Err(_)) => {
                 // `guard` drops and evicts the failed session; try another if available.

@@ -5,8 +5,91 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
 
 use crate::error::{CoreError, Result};
+
+const UDP_SOCKET_POOL_MAX_IDLE: usize = 128;
+
+#[derive(Debug, Default)]
+pub(crate) struct UdpSocketPool {
+    sockets: std::sync::Mutex<Vec<UdpSocket>>,
+}
+
+impl UdpSocketPool {
+    fn pop(&self) -> Option<UdpSocket> {
+        self.sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop()
+    }
+
+    fn put(&self, sock: UdpSocket) {
+        let mut guard = self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < UDP_SOCKET_POOL_MAX_IDLE {
+            guard.push(sock);
+        }
+    }
+}
+
+pub(crate) fn tx_id_matches(query: &[u8], resp: &[u8]) -> bool {
+    query.len() >= 2 && resp.len() >= 2 && query[0..2] == resp[0..2]
+}
+
+pub(crate) fn is_udp_truncated(resp: &[u8]) -> bool {
+    resp.len() >= 12 && (resp[2] & 0x02) != 0
+}
+
+async fn bind_connected_udp(addr: SocketAddr) -> Result<UdpSocket> {
+    let bind_addr = if addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = UdpSocket::bind(bind_addr).await?;
+    sock.connect(addr).await?;
+    Ok(sock)
+}
+
+async fn udp_roundtrip(socket: &UdpSocket, query_wire: &[u8]) -> Result<Vec<u8>> {
+    socket.send(query_wire).await?;
+    let mut buf = vec![0_u8; 4096];
+    let n = socket.recv(&mut buf).await?;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+pub(crate) async fn exchange_udp(
+    addr: SocketAddr,
+    pool: &UdpSocketPool,
+    query_wire: &[u8],
+) -> Result<(Vec<u8>, Duration)> {
+    if let Some(sock) = pool.pop() {
+        let attempt_start = Instant::now();
+        if let Ok(resp) = udp_roundtrip(&sock, query_wire).await
+            && tx_id_matches(query_wire, &resp)
+        {
+            let elapsed = attempt_start.elapsed();
+            pool.put(sock);
+            return Ok((resp, elapsed));
+        }
+    }
+
+    let attempt_start = Instant::now();
+    let fresh = bind_connected_udp(addr).await?;
+    let resp = udp_roundtrip(&fresh, query_wire).await?;
+    let elapsed = attempt_start.elapsed();
+    if !tx_id_matches(query_wire, &resp) {
+        return Err(CoreError::Upstream(
+            "UDP DNS response transaction ID mismatch".to_string(),
+        ));
+    }
+    pool.put(fresh);
+    Ok((resp, elapsed))
+}
 
 #[derive(Default)]
 pub(crate) struct SharedQuicEndpoints {

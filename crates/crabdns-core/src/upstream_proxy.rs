@@ -1,5 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -7,6 +7,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::error::{CoreError, Result};
+use crate::upstream_mux_pool::pooled_attempt_timeout;
 use crate::upstream_transport::{
     ConnPool, UpstreamEndpoint, split_host_port, tcp_roundtrip, try_exchange_dot_pooled,
     tx_id_matches,
@@ -302,28 +303,36 @@ pub(crate) async fn exchange_tcp_via_proxy_pooled(
     target_host: &str,
     target_port: u16,
     query_wire: &[u8],
-) -> Result<Vec<u8>> {
+    timeout: Duration,
+) -> Result<(Vec<u8>, Duration)> {
+    let attempt_timeout = pooled_attempt_timeout(timeout);
     for _ in 0..MAX_POOLED_RETRIES {
         let Some((mut stream, created_at)) = pool.pop_fresh() else {
             break;
         };
-        if let Ok(resp) = tcp_roundtrip(&mut stream, query_wire).await
-            && tx_id_matches(query_wire, &resp)
-        {
-            pool.put_with_created(stream, created_at);
-            return Ok(resp);
+        let attempt_start = Instant::now();
+        match tokio::time::timeout(attempt_timeout, tcp_roundtrip(&mut stream, query_wire)).await {
+            Ok(Ok(resp)) if tx_id_matches(query_wire, &resp) => {
+                let elapsed = attempt_start.elapsed();
+                pool.put_with_created(stream, created_at);
+                return Ok((resp, elapsed));
+            }
+            Ok(Ok(_) | Err(_)) => {}
+            Err(_) => break,
         }
     }
 
+    let attempt_start = Instant::now();
     let mut stream = connect_tcp_via_proxy(proxy, proxy_addrs, target_host, target_port).await?;
     let resp = tcp_roundtrip(&mut stream, query_wire).await?;
+    let elapsed = attempt_start.elapsed();
     if !tx_id_matches(query_wire, &resp) {
         return Err(CoreError::Upstream(
             "TCP DNS response transaction ID mismatch".to_string(),
         ));
     }
     pool.put(stream);
-    Ok(resp)
+    Ok((resp, elapsed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,7 +375,7 @@ pub(crate) async fn exchange_endpoint_via_proxy(
     resolved_dot_ip: Option<String>,
     query_wire: &[u8],
     timeout: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Duration)> {
     match endpoint {
         UpstreamEndpoint::Tcp(addr) => {
             exchange_tcp_via_proxy_pooled(
@@ -376,16 +385,18 @@ pub(crate) async fn exchange_endpoint_via_proxy(
                 &addr.ip().to_string(),
                 addr.port(),
                 query_wire,
+                timeout,
             )
             .await
         }
         UpstreamEndpoint::Dot { addr, server_name } => {
-            if let Some(resp) = try_exchange_dot_pooled(dot_pool, query_wire, timeout).await {
-                return Ok(resp);
+            if let Some(res) = try_exchange_dot_pooled(dot_pool, query_wire, timeout).await {
+                return Ok(res);
             }
             let (host, port) = split_host_port(addr, 853);
             let target_host = resolved_dot_ip.unwrap_or(host);
-            exchange_dot_via_proxy(
+            let attempt_start = Instant::now();
+            let resp = exchange_dot_via_proxy(
                 proxy,
                 proxy_addrs,
                 tls_connector,
@@ -395,10 +406,14 @@ pub(crate) async fn exchange_endpoint_via_proxy(
                 server_name,
                 query_wire,
             )
-            .await
+            .await?;
+            Ok((resp, attempt_start.elapsed()))
         }
         UpstreamEndpoint::Doh { url } => {
-            exchange_doh_via_proxy(proxy, proxy_addrs, tls_connector, url, query_wire).await
+            let attempt_start = Instant::now();
+            let resp =
+                exchange_doh_via_proxy(proxy, proxy_addrs, tls_connector, url, query_wire).await?;
+            Ok((resp, attempt_start.elapsed()))
         }
         UpstreamEndpoint::Udp(_) | UpstreamEndpoint::Doq { .. } | UpstreamEndpoint::Doh3 { .. } => {
             Err(CoreError::Config(
@@ -664,13 +679,14 @@ mod tests {
         let proxy = ParsedProxy::parse(&format!("http://user:pass@{proxy_addr}")).unwrap();
         let pool = ConnPool::default();
         let query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x00];
-        let resp = exchange_tcp_via_proxy_pooled(
+        let (resp, _elapsed) = exchange_tcp_via_proxy_pooled(
             &proxy,
             &[proxy_addr],
             &pool,
             &dns_addr.ip().to_string(),
             dns_addr.port(),
             &query,
+            Duration::from_secs(2),
         )
         .await
         .unwrap();

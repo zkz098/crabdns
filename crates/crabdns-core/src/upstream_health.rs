@@ -10,6 +10,33 @@ pub(crate) const UNHEALTHY_FAILURE_THRESHOLD: u32 = 3;
 pub(crate) const UNHEALTHY_BASE_COOLDOWN_MS: u64 = 5_000;
 pub(crate) const UNHEALTHY_MAX_COOLDOWN_MS: u64 = 120_000;
 const MAX_BACKOFF_EXPONENT: u32 = 6;
+/// After this idle window without a successful request, old EWMA weight is halved on the next sample.
+pub(crate) const EWMA_IDLE_DECAY_MS: u64 = 60_000;
+/// After this idle window without a successful request, old EWMA is treated as expired and reset.
+pub(crate) const EWMA_IDLE_RESET_MS: u64 = 300_000;
+/// Single-sample upward spike multiplier for outlier winsorization.
+pub(crate) const EWMA_OUTLIER_FACTOR: u64 = 4;
+/// Minimum cap (200 ms) for upward spike winsorization so fast endpoints still track moderate slowdowns.
+pub(crate) const EWMA_OUTLIER_FLOOR_US: u64 = 200_000;
+
+fn clamp_sample_us(elapsed_us: u64, timeout_us: u64) -> u64 {
+    let max_us = timeout_us.max(1);
+    elapsed_us.clamp(1, max_us)
+}
+
+fn compute_next_ewma_us(prev: u64, sample_us: u64, idle_ms: u64) -> u64 {
+    if prev == 0 || idle_ms >= EWMA_IDLE_RESET_MS {
+        return sample_us;
+    }
+    if idle_ms >= EWMA_IDLE_DECAY_MS {
+        return prev.saturating_add(sample_us) / 2;
+    }
+    let outlier_cap = prev
+        .saturating_mul(EWMA_OUTLIER_FACTOR)
+        .max(EWMA_OUTLIER_FLOOR_US);
+    let effective = sample_us.min(outlier_cap);
+    prev.saturating_mul(7).saturating_add(effective) / 8
+}
 
 pub(crate) fn compute_backoff_cooldown_ms(exponent: u32, entropy: u64) -> u64 {
     let shift = exponent.min(MAX_BACKOFF_EXPONENT);
@@ -63,6 +90,7 @@ pub(crate) struct EndpointHealth {
     pub(crate) backoff_exponent: AtomicU32,
     pub(crate) probe_inflight: AtomicBool,
     pub(crate) ewma_latency_us: AtomicU64,
+    pub(crate) last_success_ms: AtomicU64,
     pub(crate) total_requests: AtomicU64,
     pub(crate) total_failures: AtomicU64,
 }
@@ -110,20 +138,86 @@ impl EndpointHealth {
         (false, None)
     }
 
-    pub(crate) fn record_success(&self, elapsed_us: u64) {
+    fn advance_last_success_ms(&self, now_ms: u64) -> u64 {
+        #[cfg(feature = "loom")]
+        let res = self
+            .last_success_ms
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if now_ms > cur { Some(now_ms) } else { None }
+            });
+        #[cfg(not(feature = "loom"))]
+        let res = self
+            .last_success_ms
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if now_ms > cur { Some(now_ms) } else { None }
+            });
+        match res {
+            Ok(prev) | Err(prev) => prev,
+        }
+    }
+
+    pub(crate) fn effective_ewma_us(&self, now_ms: u64) -> u64 {
+        let ewma = self.ewma_latency_us.load(Ordering::Relaxed);
+        if ewma == 0 {
+            return 0;
+        }
+        let last = self.last_success_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return ewma;
+        }
+        let idle_ms = now_ms.saturating_sub(last);
+        if idle_ms >= EWMA_IDLE_RESET_MS {
+            0
+        } else if idle_ms >= EWMA_IDLE_DECAY_MS {
+            ewma / 2
+        } else {
+            ewma
+        }
+    }
+
+    pub(crate) fn record_success(&self, elapsed_us: u64, timeout_us: u64, now_ms: u64) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.store(0, Ordering::Relaxed);
         self.unhealthy_until_ms.store(0, Ordering::Relaxed);
         self.backoff_exponent.store(0, Ordering::Relaxed);
         self.probe_inflight.store(false, Ordering::Release);
 
-        let prev = self.ewma_latency_us.load(Ordering::Relaxed);
-        let next = if prev == 0 {
-            elapsed_us.max(1)
+        let prev_ts = self.advance_last_success_ms(now_ms);
+        let idle_ms = if prev_ts == 0 {
+            0
         } else {
-            (prev * 7 + elapsed_us.max(1)) / 8
+            now_ms.saturating_sub(prev_ts)
         };
-        self.ewma_latency_us.store(next, Ordering::Relaxed);
+        let is_stalled_sample = timeout_us > 0 && elapsed_us > timeout_us;
+        let sample_us = clamp_sample_us(elapsed_us, timeout_us);
+
+        let update = |prev: u64| {
+            if is_stalled_sample && prev > 0 {
+                return None;
+            }
+            Some(compute_next_ewma_us(prev, sample_us, idle_ms))
+        };
+
+        #[cfg(feature = "loom")]
+        let _ = self
+            .ewma_latency_us
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, update);
+        #[cfg(not(feature = "loom"))]
+        let _ = self
+            .ewma_latency_us
+            .try_update(Ordering::AcqRel, Ordering::Acquire, update);
+    }
+
+    pub(crate) fn record_probe_success(&self, elapsed_us: u64, timeout_us: u64, now_ms: u64) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.unhealthy_until_ms.store(0, Ordering::Relaxed);
+        self.backoff_exponent.store(0, Ordering::Relaxed);
+        self.probe_inflight.store(false, Ordering::Release);
+
+        let sample_us = clamp_sample_us(elapsed_us, timeout_us);
+        self.ewma_latency_us.swap(sample_us, Ordering::AcqRel);
+        let _ = self.advance_last_success_ms(now_ms);
     }
 
     pub(crate) fn record_failure(&self, now_ms: u64) {
@@ -219,7 +313,7 @@ mod loom_tests {
                     if let Some(ref mut g) = guard {
                         g.defused = true;
                     }
-                    h1.record_success(500);
+                    h1.record_success(500, 3_000_000, 200);
                 }
             });
 
@@ -309,6 +403,96 @@ mod loom_tests {
             t2.join().unwrap();
             assert_eq!(winners.load(Ordering::Relaxed), 1);
             assert_eq!(last_prune_ms.load(Ordering::Acquire), 5_000);
+        });
+    }
+
+    #[test]
+    fn loom_record_success_cas_preserves_both_updates() {
+        loom::model(|| {
+            let health = Arc::new(EndpointHealth::default());
+            health.ewma_latency_us.store(80_000, Ordering::Release);
+            health.last_success_ms.store(1_000, Ordering::Release);
+
+            let h1 = Arc::clone(&health);
+            let t1 = thread::spawn(move || {
+                h1.record_success(16_000, 3_000_000, 1_010);
+            });
+
+            let h2 = Arc::clone(&health);
+            let t2 = thread::spawn(move || {
+                h2.record_success(80_000, 3_000_000, 1_020);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let final_ewma = health.ewma_latency_us.load(Ordering::Acquire);
+            // Both serializable orders must apply both updates (no lost fast update):
+            // Order A (t1 then t2): 80_000 -> 72_000 -> 73_000
+            // Order B (t2 then t1): 80_000 -> 80_000 -> 72_000
+            assert!(
+                final_ewma == 72_000 || final_ewma == 73_000,
+                "unexpected final_ewma={final_ewma} (lost update?)"
+            );
+            assert_eq!(health.last_success_ms.load(Ordering::Acquire), 1_020);
+            assert_eq!(health.total_requests.load(Ordering::Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn loom_record_success_skips_stalled_sample_and_keeps_monotonic_ts() {
+        loom::model(|| {
+            let health = Arc::new(EndpointHealth::default());
+            health.ewma_latency_us.store(20_000, Ordering::Release);
+            health.last_success_ms.store(1_000, Ordering::Release);
+
+            let h1 = Arc::clone(&health);
+            let t1 = thread::spawn(move || {
+                // Stalled sample (> timeout_us) must be skipped when prev > 0.
+                h1.record_success(20_000_000, 3_000_000, 1_500);
+            });
+
+            let h2 = Arc::clone(&health);
+            let t2 = thread::spawn(move || {
+                h2.record_success(28_000, 3_000_000, 2_000);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            assert_eq!(health.ewma_latency_us.load(Ordering::Acquire), 21_000);
+            assert_eq!(health.last_success_ms.load(Ordering::Acquire), 2_000);
+            assert_eq!(health.total_requests.load(Ordering::Acquire), 2);
+        });
+    }
+
+    #[test]
+    fn loom_concurrent_record_success_and_probe_refresh() {
+        loom::model(|| {
+            let health = Arc::new(EndpointHealth::default());
+            health.ewma_latency_us.store(2_000_000, Ordering::Release);
+            health.last_success_ms.store(1_000, Ordering::Release);
+
+            let h1 = Arc::clone(&health);
+            let t1 = thread::spawn(move || {
+                h1.record_probe_success(10_000, 3_000_000, 500_000);
+            });
+
+            let h2 = Arc::clone(&health);
+            let t2 = thread::spawn(move || {
+                h2.record_success(1_000_000, 3_000_000, 499_000);
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            let final_ewma = health.ewma_latency_us.load(Ordering::Acquire);
+            assert!(
+                (10_000..=1_000_000).contains(&final_ewma),
+                "final_ewma out of expected range: {final_ewma}"
+            );
+            assert_eq!(health.last_success_ms.load(Ordering::Acquire), 500_000);
+            assert_eq!(health.total_requests.load(Ordering::Acquire), 2);
         });
     }
 }

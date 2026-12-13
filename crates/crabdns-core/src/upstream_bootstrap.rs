@@ -370,7 +370,9 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) = try_exchange_dot_pooled(pool, wire, self.inner.timeout).await {
+                if let Some((resp, _)) =
+                    try_exchange_dot_pooled(pool, wire, self.inner.timeout).await
+                {
                     return Ok(resp);
                 }
                 let connector = self.inner.tls_connector.as_ref().ok_or_else(|| {
@@ -389,7 +391,9 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) = try_exchange_doq_pooled(pool, wire, self.inner.timeout).await {
+                if let Some((resp, _)) =
+                    try_exchange_doq_pooled(pool, wire, self.inner.timeout).await
+                {
                     return Ok(resp);
                 }
                 let cfg = self.inner.doq_client_config.as_ref().ok_or_else(|| {
@@ -403,7 +407,7 @@ impl BootstrapResolver {
                 server_name,
                 pool,
             } => {
-                if let Some(resp) =
+                if let Some((resp, _)) =
                     try_exchange_h3_pooled(pool, url, wire, self.inner.timeout).await
                 {
                     return Ok(resp);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::upstream_health::{
-    UNHEALTHY_BASE_COOLDOWN_MS, UNHEALTHY_FAILURE_THRESHOLD, UNHEALTHY_MAX_COOLDOWN_MS,
-    compute_backoff_cooldown_ms,
+    EWMA_IDLE_DECAY_MS, EWMA_IDLE_RESET_MS, UNHEALTHY_BASE_COOLDOWN_MS,
+    UNHEALTHY_FAILURE_THRESHOLD, UNHEALTHY_MAX_COOLDOWN_MS, compute_backoff_cooldown_ms,
 };
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, RecordType};
@@ -227,7 +227,7 @@ fn test_half_open_single_probe_prevents_thundering_herd() {
     assert_eq!(health.backoff_exponent.load(Ordering::Relaxed), 2);
 
     // Recovery resets backoff exponent.
-    health.record_success(2_000);
+    health.record_success(2_000, 3_000_000, second_until);
     assert_eq!(health.backoff_exponent.load(Ordering::Relaxed), 0);
     assert!(health.is_healthy(second_until));
 }
@@ -323,4 +323,138 @@ async fn test_servfail_failover_and_health_tracking() {
         );
     }
     assert!(!all_bad.health_snapshot()[0].healthy);
+}
+
+#[test]
+fn test_ewma_clamping_outlier_protection_and_stalled_sample_skip() {
+    let health = EndpointHealth::default();
+    let timeout_us = 3_000_000;
+
+    // First sample exceeding timeout is clamped to timeout_us.
+    health.record_success(25_000_000, timeout_us, 1_000);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), timeout_us);
+
+    // Manual probe immediately resets stale high EWMA to fresh RTT.
+    health.record_probe_success(20_000, timeout_us, 2_000);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), 20_000);
+
+    // A stalled sample (> timeout_us, e.g. VM pause bypassing timeout) is skipped once prev > 0.
+    health.record_success(45_000_000, timeout_us, 3_000);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), 20_000);
+
+    // A single in-timeout spike (3000ms) is winsorized to max(4*20ms, 200ms) = 200ms:
+    // (20_000 * 7 + 200_000) / 8 = 42_500 us.
+    health.record_success(3_000_000, timeout_us, 4_000);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), 42_500);
+}
+
+#[test]
+fn test_ewma_idle_decay_and_reset() {
+    let health = EndpointHealth::default();
+    let timeout_us = 3_000_000;
+
+    health.record_probe_success(2_000_000, timeout_us, 1_000);
+    assert_eq!(health.effective_ewma_us(1_000), 2_000_000);
+
+    // After EWMA_IDLE_DECAY_MS, effective latency is halved and next sample blends 50/50.
+    let after_decay = 1_000 + EWMA_IDLE_DECAY_MS;
+    assert_eq!(health.effective_ewma_us(after_decay), 1_000_000);
+    health.record_success(20_000, timeout_us, after_decay);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), 1_010_000);
+
+    // After EWMA_IDLE_RESET_MS, effective latency resets to 0 and next sample replaces EWMA.
+    let after_reset = after_decay + EWMA_IDLE_RESET_MS;
+    assert_eq!(health.effective_ewma_us(after_reset), 0);
+    health.record_success(15_000, timeout_us, after_reset);
+    assert_eq!(health.ewma_latency_us.load(Ordering::Relaxed), 15_000);
+}
+
+#[tokio::test]
+async fn test_probe_all_immediately_resets_stale_high_ewma() {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind mock");
+    let mock_addr = sock.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let mut buf = [0_u8; 512];
+        while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+            let mut resp = buf[..len].to_vec();
+            if resp.len() >= 4 {
+                resp[2] |= 0x80; // QR=1
+                resp[3] &= 0xF0; // RCODE=NOERROR
+            }
+            let _ = sock.send_to(&resp, peer).await;
+        }
+    });
+
+    let pool = UpstreamPool::new(&[format!("udp://{mock_addr}")], 3_000).expect("pool");
+    // Simulate stale high EWMA (2500ms).
+    pool.health[0]
+        .ewma_latency_us
+        .store(2_500_000, Ordering::Relaxed);
+    pool.health[0]
+        .last_success_ms
+        .store(monotonic_now_ms(), Ordering::Relaxed);
+
+    // A single probe_all() call should refresh EWMA immediately to the fast local RTT.
+    pool.probe_all().await;
+    let snap = pool.health_snapshot();
+    assert!(
+        snap[0].ewma_latency_ms < 200,
+        "expected immediate probe refresh, got {}ms",
+        snap[0].ewma_latency_ms
+    );
+}
+
+#[tokio::test]
+async fn test_tcp_pooled_half_open_fallback_excludes_stale_wait_from_ewma() {
+    use tokio::net::TcpListener;
+
+    // Listener 1: accepts a connection and stalls forever (simulates a half-open pooled socket).
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+    let dead_addr = dead_listener.local_addr().expect("dead addr");
+    let _dead_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = dead_listener.accept().await {
+            held.push(s);
+        }
+    });
+
+    // Listener 2: fast mock TCP DNS server.
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind good");
+    let good_addr = good_listener.local_addr().expect("good addr");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = good_listener.accept().await {
+            tokio::spawn(async move {
+                while let Ok(req) = read_tcp_framed(&mut stream).await {
+                    let mut resp = req;
+                    if resp.len() >= 4 {
+                        resp[2] |= 0x80;
+                        resp[3] &= 0xF0;
+                    }
+                    if send_tcp_framed(&mut stream, &resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Timeout 2000ms => pooled_attempt_timeout = 1000ms.
+    let pool = UpstreamPool::new(&[format!("tcp://{good_addr}")], 2_000).expect("pool");
+    let stalled_client = TcpStream::connect(dead_addr).await.expect("connect dead");
+    pool.tcp_pools[0].put(stalled_client);
+
+    let query = [
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x01,
+    ];
+    let (resp, _) = pool.exchange(&query).await.expect("fallback ok");
+    assert_eq!(&resp[0..2], &[0x12, 0x34]);
+
+    let snap = pool.health_snapshot();
+    // Stale pooled attempt waited ~1000ms, but recorded EWMA should only reflect the fresh dial+RTT (< 300ms).
+    assert!(
+        snap[0].ewma_latency_ms < 300,
+        "stale pooled wait leaked into EWMA: {}ms",
+        snap[0].ewma_latency_ms
+    );
 }

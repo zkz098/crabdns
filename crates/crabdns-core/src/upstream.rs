@@ -19,7 +19,7 @@ pub use crate::upstream_transport::UpstreamEndpoint;
 pub use crate::upstream_transport::UpstreamStatus;
 use crate::upstream_transport::{
     ConnPool, H3Session, MuxConnPool, SharedQuicEndpoints, UdpSocketPool, build_doh_http_client,
-    build_doq_client_config, build_h3_client_config, exchange_doh,
+    build_doq_client_config, build_h3_client_config, exchange_doh_timed,
     exchange_doq_addrs_with_endpoints, exchange_dot_addrs, exchange_h3_addrs_with_endpoints,
     exchange_tcp_pooled, exchange_udp, is_udp_truncated, try_exchange_doq_pooled,
     try_exchange_dot_pooled, try_exchange_h3_pooled,
@@ -217,7 +217,7 @@ impl UpstreamPool {
             0x02, 0x00, 0x01,
         ];
         for idx in 0..self.endpoints.len() {
-            let _ = self.try_endpoint(idx, &PROBE_QUERY, None).await;
+            let _ = self.try_endpoint(idx, &PROBE_QUERY, None, true).await;
         }
     }
 
@@ -243,10 +243,9 @@ impl UpstreamPool {
         }
         if self.strategy == UpstreamStrategy::LeastLatency {
             selected.sort_by_key(|(i, _)| {
-                let lat = self.health[*i].ewma_latency_us.load(Ordering::Relaxed);
+                let lat = self.health[*i].effective_ewma_us(now_ms);
                 let fails = self.health[*i].consecutive_failures.load(Ordering::Relaxed);
-                let base = if lat == 0 { 0 } else { lat };
-                base.saturating_add(u64::from(fails).saturating_mul(50_000))
+                lat.saturating_add(u64::from(fails).saturating_mul(50_000))
             });
         }
         selected
@@ -260,7 +259,7 @@ impl UpstreamPool {
         let mut last_err = CoreError::Upstream("no upstream endpoints configured".to_string());
         let mut fallback_err_resp: Option<(Vec<u8>, String)> = None;
         for (idx, guard) in candidates {
-            match self.try_endpoint(idx, query_wire, guard).await {
+            match self.try_endpoint(idx, query_wire, guard, false).await {
                 EndpointAttempt::Ok(ok) => return Ok(ok),
                 EndpointAttempt::ErrorResponse(resp) => {
                     if fallback_err_resp.is_none() {
@@ -288,7 +287,7 @@ impl UpstreamPool {
             .into_iter()
             .map(|(idx, guard)| {
                 Box::pin(async move {
-                    match self.try_endpoint(idx, query_wire, guard).await {
+                    match self.try_endpoint(idx, query_wire, guard, false).await {
                         EndpointAttempt::Ok(ok) => Ok(ok),
                         EndpointAttempt::ErrorResponse(resp) => {
                             let label = resp.1.clone();
@@ -328,15 +327,15 @@ impl UpstreamPool {
         idx: usize,
         query_wire: &[u8],
         mut probe_guard: Option<ProbeGuard<'_>>,
+        is_probe: bool,
     ) -> EndpointAttempt {
         let endpoint = &self.endpoints[idx];
         let health = &self.health[idx];
         let label = endpoint_label(endpoint);
-        let start = Instant::now();
 
         match tokio::time::timeout(self.timeout, self.exchange_one(idx, endpoint, query_wire)).await
         {
-            Ok(Ok(resp)) => {
+            Ok(Ok((resp, attempt_elapsed))) => {
                 if let Some(ref mut g) = probe_guard {
                     g.defused = true;
                 }
@@ -350,8 +349,16 @@ impl UpstreamPool {
                     health.record_error_response(monotonic_now_ms());
                     return EndpointAttempt::ErrorResponse((resp, label));
                 }
-                let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-                health.record_success(elapsed_us);
+                let elapsed_us = u64::try_from(attempt_elapsed.as_micros()).unwrap_or(u64::MAX);
+                let timeout_us = u64::try_from(self.timeout.as_micros())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let now_ms = monotonic_now_ms();
+                if is_probe {
+                    health.record_probe_success(elapsed_us, timeout_us, now_ms);
+                } else {
+                    health.record_success(elapsed_us, timeout_us, now_ms);
+                }
                 EndpointAttempt::Ok((resp, label))
             }
             Ok(Err(err)) => {
@@ -380,7 +387,7 @@ impl UpstreamPool {
         idx: usize,
         endpoint: &UpstreamEndpoint,
         query_wire: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Duration)> {
         if let Some(proxy) = &self.proxy {
             return self
                 .exchange_one_proxied(idx, endpoint, proxy, query_wire)
@@ -388,10 +395,12 @@ impl UpstreamPool {
         }
         match endpoint {
             UpstreamEndpoint::Udp(addr) => {
-                let resp = exchange_udp(*addr, &self.udp_pools[idx], query_wire).await?;
+                let (resp, elapsed) = exchange_udp(*addr, &self.udp_pools[idx], query_wire).await?;
                 if is_udp_truncated(&resp) {
-                    match exchange_tcp_pooled(*addr, &self.tcp_pools[idx], query_wire).await {
-                        Ok(tcp_resp) => return Ok(tcp_resp),
+                    match exchange_tcp_pooled(*addr, &self.tcp_pools[idx], query_wire, self.timeout)
+                        .await
+                    {
+                        Ok(tcp_res) => return Ok(tcp_res),
                         Err(err) => {
                             tracing::debug!(
                                 addr = %addr,
@@ -401,38 +410,43 @@ impl UpstreamPool {
                         }
                     }
                 }
-                Ok(resp)
+                Ok((resp, elapsed))
             }
             UpstreamEndpoint::Tcp(addr) => {
-                exchange_tcp_pooled(*addr, &self.tcp_pools[idx], query_wire).await
+                exchange_tcp_pooled(*addr, &self.tcp_pools[idx], query_wire, self.timeout).await
             }
             UpstreamEndpoint::Dot { addr, server_name } => {
-                if let Some(resp) =
+                if let Some(res) =
                     try_exchange_dot_pooled(&self.dot_pools[idx], query_wire, self.timeout).await
                 {
-                    return Ok(resp);
+                    return Ok(res);
                 }
                 let (host, port) = split_host_port(addr, 853);
                 let addrs = self.bootstrap.resolve_socket_addrs(&host, port).await?;
-                exchange_dot_addrs(
+                let attempt_start = Instant::now();
+                let resp = exchange_dot_addrs(
                     &self.tls_connector,
                     &addrs,
                     &self.dot_pools[idx],
                     server_name,
                     query_wire,
                 )
-                .await
+                .await?;
+                Ok((resp, attempt_start.elapsed()))
             }
-            UpstreamEndpoint::Doh { url } => exchange_doh(&self.http_client, url, query_wire).await,
+            UpstreamEndpoint::Doh { url } => {
+                exchange_doh_timed(&self.http_client, url, query_wire).await
+            }
             UpstreamEndpoint::Doq { addr, server_name } => {
-                if let Some(resp) =
+                if let Some(res) =
                     try_exchange_doq_pooled(&self.doq_pools[idx], query_wire, self.timeout).await
                 {
-                    return Ok(resp);
+                    return Ok(res);
                 }
                 let (host, port) = split_host_port(addr, 853);
                 let addrs = self.bootstrap.resolve_socket_addrs(&host, port).await?;
-                exchange_doq_addrs_with_endpoints(
+                let attempt_start = Instant::now();
+                let resp = exchange_doq_addrs_with_endpoints(
                     Some(&self.quic_endpoints),
                     &self.doq_client_config,
                     &addrs,
@@ -440,16 +454,18 @@ impl UpstreamPool {
                     server_name,
                     query_wire,
                 )
-                .await
+                .await?;
+                Ok((resp, attempt_start.elapsed()))
             }
             UpstreamEndpoint::Doh3 { url, host, port } => {
-                if let Some(resp) =
+                if let Some(res) =
                     try_exchange_h3_pooled(&self.h3_pools[idx], url, query_wire, self.timeout).await
                 {
-                    return Ok(resp);
+                    return Ok(res);
                 }
                 let addrs = self.bootstrap.resolve_socket_addrs(host, *port).await?;
-                exchange_h3_addrs_with_endpoints(
+                let attempt_start = Instant::now();
+                let resp = exchange_h3_addrs_with_endpoints(
                     Some(&self.quic_endpoints),
                     &self.h3_client_config,
                     &addrs,
@@ -458,7 +474,8 @@ impl UpstreamPool {
                     url,
                     query_wire,
                 )
-                .await
+                .await?;
+                Ok((resp, attempt_start.elapsed()))
             }
         }
     }
@@ -469,7 +486,7 @@ impl UpstreamPool {
         endpoint: &UpstreamEndpoint,
         proxy: &ParsedProxy,
         query_wire: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Duration)> {
         let (proxy_host, proxy_port) = proxy.proxy_host_port();
         let proxy_addrs = self
             .bootstrap
