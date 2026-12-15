@@ -323,3 +323,105 @@ fn test_fjall_presets_and_disk_quota() {
     );
     assert!(!storage.is_disk_pressure_active());
 }
+
+#[test]
+fn test_cgroup_memory_detection_and_auto_profile() {
+    use crate::models::{
+        detect_cgroup_limit_bytes_under, effective_total_memory_mib,
+        parse_cgroup_memory_limit_bytes, parse_cgroup_v1_memory_rel_path, parse_cgroup_v2_rel_path,
+        parse_meminfo_total_bytes, resolve_auto_profile,
+    };
+    use crabdns_core::StorageProfile;
+
+    let meminfo = "MemTotal:       16384000 kB\nMemFree:         8000000 kB\n";
+    let host_bytes = parse_meminfo_total_bytes(meminfo);
+    assert_eq!(host_bytes, Some(16_384_000 * 1024));
+    assert_eq!(parse_meminfo_total_bytes("MemFree: 100 kB\n"), None);
+
+    let proc_v2 = "12:devices:/user.slice\n0::/user.slice/user-1000.slice/crabdns-soak.scope\n";
+    assert_eq!(
+        parse_cgroup_v2_rel_path(proc_v2),
+        Some("/user.slice/user-1000.slice/crabdns-soak.scope")
+    );
+    assert_eq!(parse_cgroup_v1_memory_rel_path(proc_v2), None);
+
+    let proc_v1 = "5:cpuacct,cpu:/kubepods/pod1\n3:blkio,memory:/docker/abc123\n";
+    assert_eq!(parse_cgroup_v2_rel_path(proc_v1), None);
+    assert_eq!(
+        parse_cgroup_v1_memory_rel_path(proc_v1),
+        Some("/docker/abc123")
+    );
+
+    assert_eq!(parse_cgroup_memory_limit_bytes("max\n"), None);
+    assert_eq!(parse_cgroup_memory_limit_bytes(""), None);
+    assert_eq!(parse_cgroup_memory_limit_bytes("0\n"), None);
+    assert_eq!(
+        parse_cgroup_memory_limit_bytes("9223372036854771712\n"),
+        None
+    );
+    assert_eq!(parse_cgroup_memory_limit_bytes("not-a-number"), None);
+    assert_eq!(
+        parse_cgroup_memory_limit_bytes("268435456\n"),
+        Some(256 * 1024 * 1024)
+    );
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let slice = root.path().join("user.slice");
+    let scope = slice.join("crabdns-soak.scope");
+    std::fs::create_dir_all(&scope).expect("create cgroup tree");
+
+    // Leaf has "max", parent slice enforces 512 MiB, root has "max".
+    std::fs::write(root.path().join("memory.max"), "max\n").expect("write root");
+    std::fs::write(
+        slice.join("memory.max"),
+        format!("{}\n", 512_u64 * 1024 * 1024),
+    )
+    .expect("write slice");
+    std::fs::write(scope.join("memory.max"), "max\n").expect("write scope");
+    assert_eq!(
+        detect_cgroup_limit_bytes_under(
+            root.path(),
+            "/user.slice/crabdns-soak.scope",
+            "memory.max"
+        ),
+        Some(512 * 1024 * 1024)
+    );
+
+    // Leaf enforces tighter 256 MiB limit; minimum across hierarchy wins.
+    std::fs::write(
+        scope.join("memory.max"),
+        format!("{}\n", 256_u64 * 1024 * 1024),
+    )
+    .expect("write tighter scope");
+    let cgroup_limit = detect_cgroup_limit_bytes_under(
+        root.path(),
+        "/user.slice/crabdns-soak.scope",
+        "memory.max",
+    );
+    assert_eq!(cgroup_limit, Some(256 * 1024 * 1024));
+
+    // All "max" returns None.
+    std::fs::write(slice.join("memory.max"), "max\n").expect("clear slice");
+    std::fs::write(scope.join("memory.max"), "max\n").expect("clear scope");
+    assert_eq!(
+        detect_cgroup_limit_bytes_under(
+            root.path(),
+            "/user.slice/crabdns-soak.scope",
+            "memory.max"
+        ),
+        None
+    );
+
+    // 16 GiB host + 256 MiB cgroup => 256 MiB effective => Embedded profile.
+    let effective_mib = effective_total_memory_mib(host_bytes, cgroup_limit);
+    assert_eq!(effective_mib, Some(256));
+    assert_eq!(
+        resolve_auto_profile(true, effective_mib),
+        StorageProfile::Embedded
+    );
+    assert_eq!(
+        effective_total_memory_mib(Some(128 * 1024 * 1024), Some(256 * 1024 * 1024)),
+        Some(128)
+    );
+    assert_eq!(effective_total_memory_mib(None, None), None);
+}

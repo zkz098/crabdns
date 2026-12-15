@@ -103,14 +103,20 @@ def evaluate_slos(args: argparse.Namespace) -> Tuple[bool, Dict]:
     jemalloc_alloc = series_stats(steady_rows, "jemalloc_allocated_bytes", total_reqs)
     fjall_disk = series_stats(steady_rows, "fjall_bytes", total_reqs)
 
-    # Peak memory check across all phases.
+    # Peak memory check across all phases (exclude reclaimable page cache in cgroup_peak_bytes).
     all_peaks = [
         v
         for r in all_rows
-        for k in ("cgroup_peak_bytes", "rss_anon_bytes", "private_dirty_bytes")
+        for k in ("rss_anon_bytes", "private_dirty_bytes")
         if (v := parse_float(r.get(k, ""))) is not None
     ]
     peak_mem_bytes = max(all_peaks) if all_peaks else 0.0
+    cgroup_peaks = [
+        v
+        for r in all_rows
+        if (v := parse_float(r.get("cgroup_peak_bytes", ""))) is not None
+    ]
+    cgroup_peak_bytes = max(cgroup_peaks) if cgroup_peaks else None
     mem_max_bytes = parse_size_bytes(args.memory_max)
 
     baseline_fds = parse_float(steady_rows[0].get("open_fds", "")) if steady_rows else None
@@ -183,6 +189,7 @@ def evaluate_slos(args: argparse.Namespace) -> Tuple[bool, Dict]:
             "private_dirty": priv_dirty,
             "jemalloc_allocated": jemalloc_alloc,
             "peak_observed_bytes": peak_mem_bytes,
+            "cgroup_peak_observed_bytes": cgroup_peak_bytes,
             "memory_max_bytes": mem_max_bytes,
         },
         "disk": {"fjall_bytes": fjall_disk},

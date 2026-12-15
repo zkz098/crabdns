@@ -67,6 +67,14 @@ impl StorageEngine {
 
     pub fn open_with_profile(data_dir: &Path, profile: StorageProfile) -> Result<Self> {
         let preset = FjallPreset::from_profile(profile);
+        tracing::info!(
+            requested = ?profile,
+            effective = ?preset.effective_profile,
+            cache_bytes = preset.cache_bytes,
+            logs_memtable_bytes = preset.logs_memtable_bytes,
+            max_journal_bytes = preset.max_journal_bytes,
+            "opening fjall storage engine"
+        );
         let db = Database::builder(data_dir.join("fjall"))
             .cache_size(preset.cache_bytes)
             .max_journaling_size(preset.max_journal_bytes)

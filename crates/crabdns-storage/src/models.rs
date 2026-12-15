@@ -290,13 +290,138 @@ pub fn resolve_auto_profile(is_x86_64: bool, total_mem_mib: Option<u64>) -> Stor
 }
 
 fn detect_total_memory_mib() -> Option<u64> {
-    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    effective_total_memory_mib(
+        detect_meminfo_total_bytes(),
+        detect_cgroup_memory_limit_bytes(),
+    )
+}
+
+#[must_use]
+pub(crate) fn effective_total_memory_mib(
+    meminfo_bytes: Option<u64>,
+    cgroup_limit_bytes: Option<u64>,
+) -> Option<u64> {
+    let bytes = match (meminfo_bytes, cgroup_limit_bytes) {
+        (Some(host), Some(cgroup)) => host.min(cgroup),
+        (Some(bytes), None) | (None, Some(bytes)) => bytes,
+        (None, None) => return None,
+    };
+    Some(bytes / (1024 * 1024))
+}
+
+#[must_use]
+pub(crate) fn parse_meminfo_total_bytes(content: &str) -> Option<u64> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+            return Some(kb.saturating_mul(1024));
         }
     }
+    None
+}
+
+fn detect_meminfo_total_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+    parse_meminfo_total_bytes(&content)
+}
+
+#[must_use]
+pub(crate) fn parse_cgroup_v2_rel_path(proc_cgroup: &str) -> Option<&str> {
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        if parts.next() == Some("0") && parts.next() == Some("") {
+            return parts.next().map(str::trim);
+        }
+    }
+    None
+}
+
+#[must_use]
+pub(crate) fn parse_cgroup_v1_memory_rel_path(proc_cgroup: &str) -> Option<&str> {
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(id) = parts.next() else {
+            continue;
+        };
+        let Some(controllers) = parts.next() else {
+            continue;
+        };
+        let Some(rel_path) = parts.next() else {
+            continue;
+        };
+        if id != "0" && controllers.split(',').any(|c| c.trim() == "memory") {
+            return Some(rel_path.trim());
+        }
+    }
+    None
+}
+
+#[must_use]
+pub(crate) fn parse_cgroup_memory_limit_bytes(content: &str) -> Option<u64> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let bytes: u64 = trimmed.parse().ok()?;
+    // Ignore 0 and cgroup v1 kernel "unlimited" sentinels (>= 1 EiB).
+    if bytes == 0 || bytes >= (1_u64 << 60) {
+        return None;
+    }
+    Some(bytes)
+}
+
+#[must_use]
+pub(crate) fn detect_cgroup_limit_bytes_under(
+    cgroup_root: &Path,
+    rel_path: &str,
+    filename: &str,
+) -> Option<u64> {
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    let mut dir = if trimmed.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(trimmed)
+    };
+    let mut min_limit: Option<u64> = None;
+
+    while dir.starts_with(cgroup_root) {
+        if let Ok(content) = std::fs::read_to_string(dir.join(filename))
+            && let Some(limit) = parse_cgroup_memory_limit_bytes(&content)
+        {
+            min_limit = Some(min_limit.map_or(limit, |prev| prev.min(limit)));
+        }
+        if dir == cgroup_root {
+            break;
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    min_limit
+}
+
+#[cfg(target_os = "linux")]
+fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
+    let proc_cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    if let Some(v2_rel) = parse_cgroup_v2_rel_path(&proc_cgroup)
+        && let Some(limit) =
+            detect_cgroup_limit_bytes_under(Path::new("/sys/fs/cgroup"), v2_rel, "memory.max")
+    {
+        return Some(limit);
+    }
+    if let Some(v1_rel) = parse_cgroup_v1_memory_rel_path(&proc_cgroup) {
+        return detect_cgroup_limit_bytes_under(
+            Path::new("/sys/fs/cgroup/memory"),
+            v1_rel,
+            "memory.limit_in_bytes",
+        );
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_cgroup_memory_limit_bytes() -> Option<u64> {
     None
 }
 

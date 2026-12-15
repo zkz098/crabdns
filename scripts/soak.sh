@@ -241,14 +241,17 @@ launch_crabdns >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 if [[ "$USE_CGROUP" -eq 1 ]]; then
-  for _ in $(seq 1 20); do
+  for _ in $(seq 1 50); do
     cg_rel="$(awk -F: '$1 == "0" {print $3; exit}' "/proc/$SERVER_PID/cgroup" 2>/dev/null || true)"
-    if [[ -n "$cg_rel" ]] && [[ -d "/sys/fs/cgroup${cg_rel}" ]]; then
+    if [[ "$cg_rel" == *"${SCOPE_UNIT}.scope"* ]] && [[ -d "/sys/fs/cgroup${cg_rel}" ]]; then
       CGROUP_PATH="/sys/fs/cgroup${cg_rel}"
       break
     fi
     sleep 0.1
   done
+  if [[ -z "$CGROUP_PATH" ]]; then
+    echo "[soak] warning: could not locate cgroup path for ${SCOPE_UNIT}.scope" >&2
+  fi
 fi
 
 echo "elapsed_s,phase,private_dirty_bytes,pss_bytes,rss_anon_bytes,jemalloc_allocated_bytes,jemalloc_active_bytes,jemalloc_resident_bytes,cgroup_current_bytes,cgroup_peak_bytes,open_fds,threads,close_wait_sockets,fjall_bytes,proc_write_bytes,cache_entries,filter_rules,auth_sessions,auth_attempts,acl_tracked_clients,singleflight_inflight,rdns_inflight,bg_refresh_inflight,log_channel_dropped_total" >"$METRICS_CSV"
