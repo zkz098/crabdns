@@ -167,6 +167,7 @@ hosts_enabled = true
 hosts_path = "${HOSTS_FILE}"
 trusted_proxies = ["127.0.0.1"]
 log_retention_hours = 1
+log_max_disk_mb = 64
 upstream_timeout_ms = 2000
 rate_limit_qps = 0
 EOF
@@ -198,6 +199,10 @@ if [[ "$CGROUP_MODE" != "off" ]] && command -v systemd-run >/dev/null 2>&1; then
   else
     echo "[soak] systemd-run --user --scope unavailable; running without cgroup scope"
   fi
+fi
+
+if [[ "$USE_CGROUP" -eq 0 ]]; then
+  echo 'storage_profile = "embedded"' >>"$CONFIG_FILE"
 fi
 
 # Isolate loopback soak traffic from ambient HTTP_PROXY/NO_PROXY globs (e.g. 127.*).
@@ -441,7 +446,7 @@ SERVER_PID=""
 
 if [[ "$USE_PROF" -eq 1 ]] && [[ -s "$OUT_DIR/heap_warmup.pb" ]] && [[ -s "$OUT_DIR/heap_end.pb" ]]; then
   if command -v go >/dev/null 2>&1; then
-    go tool pprof -top -base "$OUT_DIR/heap_warmup.pb" "$OUT_DIR/heap_end.pb" >"$OUT_DIR/pprof_diff.txt" 2>&1 || true
+    go tool pprof -top -hide='_rjem_je_|prof_backtrace' -base "$OUT_DIR/heap_warmup.pb" "$OUT_DIR/heap_end.pb" >"$OUT_DIR/pprof_diff.txt" 2>&1 || true
     echo "[soak] top differential pprof allocations written to $OUT_DIR/pprof_diff.txt"
     head -n 25 "$OUT_DIR/pprof_diff.txt" || true
   else

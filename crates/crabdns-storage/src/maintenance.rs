@@ -52,17 +52,43 @@ impl StorageEngine {
 
     pub fn prune_oversized_logs(&self, max_disk_bytes: u64) -> Result<usize> {
         const PRUNE_CHUNK: usize = 4096;
+        const MAX_KEYS_PER_PASS: usize = 131_072;
         let current_disk = self.logs.disk_space();
+        let high_water = max_disk_bytes.saturating_add(max_disk_bytes / 2);
+        if current_disk > high_water {
+            if !self.log_quota_pressure_active.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    current_disk,
+                    max_disk_bytes,
+                    high_water,
+                    "query log disk usage exceeded 1.5x quota; degrading log disk writes"
+                );
+            }
+        } else if current_disk <= max_disk_bytes
+            && self
+                .log_quota_pressure_active
+                .swap(false, Ordering::Relaxed)
+        {
+            tracing::info!(
+                current_disk,
+                max_disk_bytes,
+                "query log disk usage recovered within quota; resuming log disk writes"
+            );
+        }
         if current_disk <= max_disk_bytes {
             return Ok(0);
         }
-        // `disk_space()` reflects compacted SSTable size and does not drop synchronously when
-        // tombstones are written, so remove a bounded byte budget and let compaction reclaim it.
-        let bytes_to_free = current_disk - max_disk_bytes;
+        // `disk_space()` reflects compacted, LZ4-compressed SSTable size and does not drop
+        // synchronously when tombstones are written, so target 75% of quota with a 2x
+        // uncompressed-to-compressed factor and then compact so space actually reclaims.
+        let target_disk = max_disk_bytes.saturating_mul(3) / 4;
+        let bytes_to_free = current_disk.saturating_sub(target_disk).saturating_mul(2);
         let mut freed_bytes = 0_u64;
         let mut removed = 0_usize;
         let mut cursor: Option<fjall::Slice> = None;
-        while freed_bytes < bytes_to_free {
+        while freed_bytes < bytes_to_free && removed < MAX_KEYS_PER_PASS {
+            let remaining = MAX_KEYS_PER_PASS - removed;
+            let chunk_cap = PRUNE_CHUNK.min(remaining);
             let mut keys = Vec::new();
             let iter = match cursor.as_ref() {
                 Some(last) => self.logs.range::<&[u8], _>((
@@ -77,7 +103,7 @@ impl StorageEngine {
                     u64::try_from(k.len().saturating_add(v.len())).unwrap_or(u64::MAX),
                 );
                 keys.push(k);
-                if keys.len() >= PRUNE_CHUNK || freed_bytes >= bytes_to_free {
+                if keys.len() >= chunk_cap || freed_bytes >= bytes_to_free {
                     break;
                 }
             }
@@ -92,7 +118,7 @@ impl StorageEngine {
             }
             batch.commit()?;
             removed += chunk_len;
-            if chunk_len < PRUNE_CHUNK {
+            if chunk_len < chunk_cap {
                 break;
             }
         }
@@ -100,6 +126,20 @@ impl StorageEngine {
             self.log_pruned_total.fetch_add(
                 u64::try_from(removed).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
+            );
+        }
+        let _ = self.logs.rotate_memtable_and_wait();
+        let _ = self.logs.major_compact();
+        let after_disk = self.logs.disk_space();
+        if after_disk <= max_disk_bytes
+            && self
+                .log_quota_pressure_active
+                .swap(false, Ordering::Relaxed)
+        {
+            tracing::info!(
+                after_disk,
+                max_disk_bytes,
+                "query log disk usage recovered within quota after compaction; resuming log disk writes"
             );
         }
         Ok(removed)

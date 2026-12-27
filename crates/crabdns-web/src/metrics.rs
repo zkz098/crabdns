@@ -472,6 +472,12 @@ fn write_runtime_metrics(
          # HELP crabdns_storage_log_disk_degraded Whether query log disk flushing is degraded (1=degraded, 0=healthy).\n\
          # TYPE crabdns_storage_log_disk_degraded gauge\n\
          crabdns_storage_log_disk_degraded {}\n\
+         # HELP crabdns_storage_memory_pressure Whether memory pressure backpressure is active (1=active, 0=inactive).\n\
+         # TYPE crabdns_storage_memory_pressure gauge\n\
+         crabdns_storage_memory_pressure {}\n\
+         # HELP crabdns_storage_log_quota_pressure Whether log disk quota backpressure is active (1=active, 0=inactive).\n\
+         # TYPE crabdns_storage_log_quota_pressure gauge\n\
+         crabdns_storage_log_quota_pressure {}\n\
          # HELP crabdns_storage_log_flush_duration_seconds_total Cumulative time spent flushing log batches.\n\
          # TYPE crabdns_storage_log_flush_duration_seconds_total counter\n\
          crabdns_storage_log_flush_duration_seconds_total {flush_secs:.6}\n\
@@ -512,6 +518,8 @@ fn write_runtime_metrics(
         storage.log_batches_retried,
         storage.log_batches_degraded_dropped,
         u8::from(storage.log_disk_degraded),
+        u8::from(storage.memory_pressure_active),
+        u8::from(storage.log_quota_pressure_active),
         storage.log_pruned_total,
     );
 }

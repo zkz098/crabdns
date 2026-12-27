@@ -14,13 +14,15 @@ mod maintenance;
 mod models;
 pub use client_stats::{ClientActivityStats, ClientProtocolCounts, ClientStatsTracker};
 pub use config_history::{ConfigSnapshotMeta, SplitDnsListMeta};
+use fjall::config::{BlockSizePolicy, FilterPolicy, PinningPolicy};
 use fjall::{Database, Keyspace, KeyspaceCreateOptions};
 pub use log_sink::spawn_log_sink;
 use models::{
     BoundedCountMap, FjallPreset, HOUR_MS, KEY_CLIENT_GROUPS, KEY_CLIENTS, KEY_COUNTERS,
     KEY_CUSTOM_RULES, KEY_CUSTOM_RULES_ENABLED, KEY_DNS_REWRITES, KEY_RUNTIME_CONFIG,
     KEY_SUBSCRIPTIONS, KEY_TIMESERIES, MAX_LOG_SCAN, PersistedCounters, TIMESERIES_BUCKETS,
-    TIMESERIES_RETENTION_MS, available_disk_bytes,
+    TIMESERIES_RETENTION_MS, available_disk_bytes, detect_effective_memory_limit_bytes,
+    evaluate_memory_pressure, read_process_rss_anon_bytes,
 };
 pub use models::{
     CompiledLogsFilter, FilterSubscription, LogsFilter, Result, StatsSnapshot, StorageError,
@@ -56,8 +58,38 @@ pub struct StorageEngine {
     pub(crate) log_batches_degraded_dropped: AtomicU64,
     pub(crate) log_disk_degraded: AtomicBool,
     pub(crate) disk_pressure_active: AtomicBool,
+    memory_limit_bytes: Option<u64>,
+    pub(crate) memory_pressure_active: AtomicBool,
+    pub(crate) log_quota_pressure_active: AtomicBool,
     pub(crate) log_flush_total_us: AtomicU64,
     log_pruned_total: AtomicU64,
+}
+
+fn open_keyspaces(
+    db: &Database,
+    preset: &FjallPreset,
+) -> Result<(Keyspace, Keyspace, Keyspace, Keyspace)> {
+    let logs = db.keyspace("logs", || {
+        KeyspaceCreateOptions::default()
+            .max_memtable_size(preset.logs_memtable_bytes)
+            .filter_policy(FilterPolicy::disabled())
+            .filter_block_pinning_policy(PinningPolicy::disabled())
+            .index_block_pinning_policy(PinningPolicy::disabled())
+            .data_block_size_policy(BlockSizePolicy::all(preset.logs_data_block_bytes))
+    })?;
+    let small_keyspace_opts = || {
+        let opts = KeyspaceCreateOptions::default().max_memtable_size(preset.small_memtable_bytes);
+        if preset.pin_small_blocks {
+            opts
+        } else {
+            opts.index_block_pinning_policy(PinningPolicy::disabled())
+                .filter_block_pinning_policy(PinningPolicy::disabled())
+        }
+    };
+    let meta = db.keyspace("meta", small_keyspace_opts)?;
+    let sub_contents = db.keyspace("sub_contents", small_keyspace_opts)?;
+    let dns_cache = db.keyspace("dns_cache", small_keyspace_opts)?;
+    Ok((logs, meta, sub_contents, dns_cache))
 }
 
 impl StorageEngine {
@@ -67,12 +99,16 @@ impl StorageEngine {
 
     pub fn open_with_profile(data_dir: &Path, profile: StorageProfile) -> Result<Self> {
         let preset = FjallPreset::from_profile(profile);
+        let memory_limit_bytes = detect_effective_memory_limit_bytes();
         tracing::info!(
             requested = ?profile,
             effective = ?preset.effective_profile,
             cache_bytes = preset.cache_bytes,
             logs_memtable_bytes = preset.logs_memtable_bytes,
             max_journal_bytes = preset.max_journal_bytes,
+            pin_small_blocks = preset.pin_small_blocks,
+            logs_data_block_bytes = preset.logs_data_block_bytes,
+            memory_limit_bytes,
             "opening fjall storage engine"
         );
         let db = Database::builder(data_dir.join("fjall"))
@@ -81,18 +117,7 @@ impl StorageEngine {
             .max_cached_files(Some(preset.max_cached_files))
             .worker_threads(preset.worker_threads)
             .open()?;
-        let logs = db.keyspace("logs", || {
-            KeyspaceCreateOptions::default().max_memtable_size(preset.logs_memtable_bytes)
-        })?;
-        let meta = db.keyspace("meta", || {
-            KeyspaceCreateOptions::default().max_memtable_size(preset.small_memtable_bytes)
-        })?;
-        let sub_contents = db.keyspace("sub_contents", || {
-            KeyspaceCreateOptions::default().max_memtable_size(preset.small_memtable_bytes)
-        })?;
-        let dns_cache = db.keyspace("dns_cache", || {
-            KeyspaceCreateOptions::default().max_memtable_size(preset.small_memtable_bytes)
-        })?;
+        let (logs, meta, sub_contents, dns_cache) = open_keyspaces(&db, &preset)?;
 
         let persisted = match meta.get(KEY_COUNTERS)? {
             Some(bytes) => match serde_json::from_slice::<PersistedCounters>(&bytes) {
@@ -157,6 +182,9 @@ impl StorageEngine {
             log_batches_degraded_dropped: AtomicU64::new(0),
             log_disk_degraded: AtomicBool::new(false),
             disk_pressure_active: AtomicBool::new(false),
+            memory_limit_bytes,
+            memory_pressure_active: AtomicBool::new(false),
+            log_quota_pressure_active: AtomicBool::new(false),
             log_flush_total_us: AtomicU64::new(0),
             log_pruned_total: AtomicU64::new(0),
         })
@@ -173,6 +201,51 @@ impl StorageEngine {
     }
 
     #[must_use]
+    pub fn is_memory_pressure_active(&self) -> bool {
+        self.memory_pressure_active.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn is_log_quota_pressure_active(&self) -> bool {
+        self.log_quota_pressure_active.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn should_degrade_log_writes(&self) -> bool {
+        self.is_disk_pressure_active()
+            || self.is_memory_pressure_active()
+            || self.is_log_quota_pressure_active()
+    }
+
+    pub fn refresh_memory_pressure(&self) -> bool {
+        let Some(limit_bytes) = self.memory_limit_bytes else {
+            return self.is_memory_pressure_active();
+        };
+        let Some(rss_anon_bytes) = read_process_rss_anon_bytes() else {
+            return self.is_memory_pressure_active();
+        };
+        let prev = self.memory_pressure_active.load(Ordering::Relaxed);
+        let next = evaluate_memory_pressure(prev, rss_anon_bytes, limit_bytes);
+        if next != prev {
+            self.memory_pressure_active.store(next, Ordering::Relaxed);
+            if next {
+                tracing::warn!(
+                    rss_anon_bytes,
+                    limit_bytes,
+                    "memory pressure detected; degrading query log disk writes to in-memory stats"
+                );
+            } else {
+                tracing::info!(
+                    rss_anon_bytes,
+                    limit_bytes,
+                    "memory pressure cleared; resuming query log disk writes"
+                );
+            }
+        }
+        next
+    }
+
+    #[must_use]
     pub fn available_disk_bytes(&self) -> Option<u64> {
         available_disk_bytes(&self.data_dir)
     }
@@ -185,6 +258,8 @@ impl StorageEngine {
             log_batches_degraded_dropped: self.log_batches_degraded_dropped.load(Ordering::Relaxed),
             log_disk_degraded: self.log_disk_degraded.load(Ordering::Relaxed),
             disk_pressure_active: self.disk_pressure_active.load(Ordering::Relaxed),
+            memory_pressure_active: self.memory_pressure_active.load(Ordering::Relaxed),
+            log_quota_pressure_active: self.log_quota_pressure_active.load(Ordering::Relaxed),
             log_flush_total_us: self.log_flush_total_us.load(Ordering::Relaxed),
             log_pruned_total: self.log_pruned_total.load(Ordering::Relaxed),
         }

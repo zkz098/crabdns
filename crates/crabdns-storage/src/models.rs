@@ -226,6 +226,8 @@ pub struct FjallPreset {
     pub worker_threads: usize,
     pub logs_memtable_bytes: u64,
     pub small_memtable_bytes: u64,
+    pub pin_small_blocks: bool,
+    pub logs_data_block_bytes: u32,
 }
 
 impl FjallPreset {
@@ -243,6 +245,8 @@ impl FjallPreset {
                 worker_threads: 2,
                 logs_memtable_bytes: 4 * 1024 * 1024,
                 small_memtable_bytes: 2 * 1024 * 1024,
+                pin_small_blocks: false,
+                logs_data_block_bytes: 16 * 1024,
             },
             StorageProfile::Balanced => Self {
                 effective_profile: StorageProfile::Balanced,
@@ -252,6 +256,8 @@ impl FjallPreset {
                 worker_threads: cpu_threads.clamp(2, 4),
                 logs_memtable_bytes: 16 * 1024 * 1024,
                 small_memtable_bytes: 4 * 1024 * 1024,
+                pin_small_blocks: true,
+                logs_data_block_bytes: 8 * 1024,
             },
             StorageProfile::Performance => Self {
                 effective_profile: StorageProfile::Performance,
@@ -261,6 +267,8 @@ impl FjallPreset {
                 worker_threads: (cpu_threads / 2).clamp(4, 8),
                 logs_memtable_bytes: 64 * 1024 * 1024,
                 small_memtable_bytes: 16 * 1024 * 1024,
+                pin_small_blocks: true,
+                logs_data_block_bytes: 8 * 1024,
             },
         }
     }
@@ -289,11 +297,62 @@ pub fn resolve_auto_profile(is_x86_64: bool, total_mem_mib: Option<u64>) -> Stor
     }
 }
 
+pub(crate) const MEMORY_PRESSURE_HIGH_PCT: u64 = 75;
+pub(crate) const MEMORY_PRESSURE_LOW_PCT: u64 = 60;
+
+#[must_use]
+pub(crate) fn evaluate_memory_pressure(
+    currently_active: bool,
+    rss_anon_bytes: u64,
+    limit_bytes: u64,
+) -> bool {
+    if limit_bytes == 0 {
+        return false;
+    }
+    let threshold_pct = if currently_active {
+        MEMORY_PRESSURE_LOW_PCT
+    } else {
+        MEMORY_PRESSURE_HIGH_PCT
+    };
+    rss_anon_bytes.saturating_mul(100) >= limit_bytes.saturating_mul(threshold_pct)
+}
+
+#[must_use]
+pub(crate) fn detect_effective_memory_limit_bytes() -> Option<u64> {
+    match (
+        detect_meminfo_total_bytes(),
+        detect_cgroup_memory_limit_bytes(),
+    ) {
+        (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
+        (Some(bytes), None) | (None, Some(bytes)) => Some(bytes),
+        (None, None) => None,
+    }
+}
+
 fn detect_total_memory_mib() -> Option<u64> {
     effective_total_memory_mib(
         detect_meminfo_total_bytes(),
         detect_cgroup_memory_limit_bytes(),
     )
+}
+
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn read_process_rss_anon_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("RssAnon:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub(crate) fn read_process_rss_anon_bytes() -> Option<u64> {
+    None
 }
 
 #[must_use]
@@ -534,6 +593,7 @@ impl BoundedCountMap {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorageRuntimeMetrics {
     pub log_batches_written: u64,
@@ -542,6 +602,8 @@ pub struct StorageRuntimeMetrics {
     pub log_batches_degraded_dropped: u64,
     pub log_disk_degraded: bool,
     pub disk_pressure_active: bool,
+    pub memory_pressure_active: bool,
+    pub log_quota_pressure_active: bool,
     pub log_flush_total_us: u64,
     pub log_pruned_total: u64,
 }

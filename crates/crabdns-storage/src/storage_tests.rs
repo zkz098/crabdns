@@ -425,3 +425,70 @@ fn test_cgroup_memory_detection_and_auto_profile() {
     );
     assert_eq!(effective_total_memory_mib(None, None), None);
 }
+
+#[test]
+fn test_fjall_preset_pinning_and_block_size() {
+    use crate::models::FjallPreset;
+    use crabdns_core::StorageProfile;
+
+    let emb = FjallPreset::from_profile(StorageProfile::Embedded);
+    assert!(!emb.pin_small_blocks);
+    assert_eq!(emb.logs_data_block_bytes, 16 * 1024);
+
+    let bal = FjallPreset::from_profile(StorageProfile::Balanced);
+    assert!(bal.pin_small_blocks);
+    assert_eq!(bal.logs_data_block_bytes, 8 * 1024);
+
+    let perf = FjallPreset::from_profile(StorageProfile::Performance);
+    assert!(perf.pin_small_blocks);
+    assert_eq!(perf.logs_data_block_bytes, 8 * 1024);
+}
+
+#[test]
+fn test_memory_pressure_hysteresis_and_degrade_flags() {
+    use crate::models::evaluate_memory_pressure;
+    use std::sync::atomic::Ordering;
+
+    let limit = 100_u64 * 1024 * 1024;
+    assert!(!evaluate_memory_pressure(false, 0, 0));
+    assert!(!evaluate_memory_pressure(false, 74 * 1024 * 1024, limit));
+    assert!(evaluate_memory_pressure(false, 75 * 1024 * 1024, limit));
+    assert!(evaluate_memory_pressure(true, 65 * 1024 * 1024, limit));
+    assert!(evaluate_memory_pressure(true, 60 * 1024 * 1024, limit));
+    assert!(!evaluate_memory_pressure(true, 59 * 1024 * 1024, limit));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage =
+        StorageEngine::open_with_profile(dir.path(), crabdns_core::StorageProfile::Embedded)
+            .expect("open embedded storage");
+    assert!(!storage.should_degrade_log_writes());
+
+    storage.disk_pressure_active.store(true, Ordering::Relaxed);
+    assert!(storage.should_degrade_log_writes());
+    storage.disk_pressure_active.store(false, Ordering::Relaxed);
+    assert!(!storage.should_degrade_log_writes());
+
+    storage
+        .memory_pressure_active
+        .store(true, Ordering::Relaxed);
+    assert!(storage.is_memory_pressure_active());
+    assert!(storage.should_degrade_log_writes());
+    storage
+        .memory_pressure_active
+        .store(false, Ordering::Relaxed);
+    assert!(!storage.should_degrade_log_writes());
+
+    storage
+        .log_quota_pressure_active
+        .store(true, Ordering::Relaxed);
+    assert!(storage.is_log_quota_pressure_active());
+    assert!(storage.should_degrade_log_writes());
+    storage
+        .log_quota_pressure_active
+        .store(false, Ordering::Relaxed);
+    assert!(!storage.should_degrade_log_writes());
+
+    let m = storage.runtime_metrics();
+    assert!(!m.memory_pressure_active);
+    assert!(!m.log_quota_pressure_active);
+}
